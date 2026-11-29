@@ -2,9 +2,11 @@
 // GPL-3.0，见仓库 LICENSE
 //
 // 壳作为宿主调用引擎（src/vd-engine.swift 零改动）：
-//   · 启动 = spawn `vd-engine create <W> <H> --hidpi --hold` 子进程 + `caffeinate -d -s` 显示+系统断言
+//   · 启动 = spawn `vd-engine create <W> <H> --hold` 子进程 + `caffeinate -d -s` 显示+系统断言
 //     （合盖保活配方，见 README）。虚拟屏活在引擎进程生命周期内，引擎没有跨进程销毁 API，
 //     所以「停止」唯一可行的实现 = 结束引擎子进程（--hold 对 SIGTERM 有清理 handler，exit(0)）。
+//   · 不传 --hidpi（0.3.9 降档，goal-40dafe）：合盖后画布是整机唯一显示器，WindowServer 合成量
+//     ∝ 像素数；非 HiDPI = 物理 1800x1169（HiDPI 的 1/4），逻辑布局不变，画布纯保活用无人看清晰度。
 //   · 状态确认不用引擎 stdout——stdout 是管道时引擎的 print 走全缓冲，--hold 进程永不 flush
 //     （2026-11-07 复现实验定案）。改用 CoreGraphics 在线列表观察：启动前记 baseline，
 //     轮询差集里第一个新屏（KYA vendor 优先匹配），这正是引擎内部 waitForNewDisplay 的同一信号源。
@@ -23,7 +25,7 @@ import Foundation
 final class EngineController: ObservableObject {
     static let shared = EngineController()
 
-    /// 保活档位：README 合盖保活配方的 1800x1169 HiDPI（16 寸 MBP 内屏逻辑分辨率）
+    /// 保活档位：1800x1169 非 HiDPI（16 寸 MBP 内屏逻辑分辨率；合盖态画布成唯一显示器，像素降载）
     static let logicalWidth = 1800
     static let logicalHeight = 1169
 
@@ -155,7 +157,7 @@ final class EngineController: ObservableObject {
     private func spawnEngine() throws -> Process {
         let p = Process()
         p.executableURL = Self.engineURL()
-        p.arguments = ["create", "\(Self.logicalWidth)", "\(Self.logicalHeight)", "--hidpi", "--hold", "--mirror-main"]
+        p.arguments = ["create", "\(Self.logicalWidth)", "\(Self.logicalHeight)", "--hold", "--mirror-main"]
         p.standardOutput = FileHandle.nullDevice
         let errPipe = Pipe()
         p.standardError = errPipe

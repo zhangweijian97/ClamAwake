@@ -95,12 +95,12 @@ Two lines deserve attention (a warn doesn't block, but read the advice on stderr
 ### Step 3: Start the engine (foreground; keep this terminal open)
 
 ```sh
-./vd-engine create 1800 1169 --hidpi --hold
+./vd-engine create 1800 1169 --hold
 ```
 
-What happens: a virtual display of 1800×1169 (pixels 3600×2338) is attached to the system; stdout prints its display id (e.g. `22`), stderr prints diagnostics; the process then stays in the foreground holding that display — **Ctrl-C or closing the terminal destroys it**.
+What happens: a virtual display of 1800×1169 (pixels 1800×1169, non-HiDPI) is attached to the system; stdout prints its display id (e.g. `22`), stderr prints diagnostics; the process then stays in the foreground holding that display — **Ctrl-C or closing the terminal destroys it**.
 
-(1800 1169 is the logical resolution of a typical MacBook panel; `--hidpi` doubles the pixels into the HiDPI tier. `1920 1080` works fine too.)
+(1800 1169 is the logical resolution of a typical MacBook panel. We deliberately omit `--hidpi`: once the lid is closed this canvas is the machine's only display, and WindowServer compositing scales with pixel count — non-HiDPI cuts the lid-closed load to 1/4 of HiDPI while the logical layout stays the same. A keep-alive canvas is never looked at, so it needs no HiDPI. `1920 1080` works fine too.)
 
 ### Step 4: Close the lid
 
@@ -169,11 +169,13 @@ Direction convention: `mirror` makes the virtual display (virtualID/slave) mirro
 ### The lid-closed no-sleep recipe
 
 ```sh
-vd-engine create 1800 1169 --hidpi --hold &
+vd-engine create 1800 1169 --hold &
 caffeinate -d &
 ```
 
 Then close the lid: the screen goes dark, the machine keeps running, and visual capture is unaffected. To undo, stop the engine process (Ctrl-C or `kill`), then run `caffeinate -u -t 3` to wake the display.
+
+The canvas deliberately omits `--hidpi` (pixels 1800×1169, not 3600×2338): once the lid is closed it is the machine's only display, WindowServer compositing scales with pixel count, and non-HiDPI cuts the lid-closed load to 1/4 of HiDPI while the logical layout stays the same. The app's built-in tier follows the same setting (since 0.3.9).
 
 ### Running inside DeepSeek Harness (plugin form)
 
@@ -283,7 +285,7 @@ stdout carries one `check=<key> result=<pass|warn|fail> detail=<…>` line per c
 ```sh
 # 1) Create the display and hold it. stdout prints the display id (fflush'd, readable
 #    immediately even when redirected to a file); stderr prints diagnostics.
-vd-engine create 1800 1169 --hidpi --hold >"$TMP/vd-id" 2>"$TMP/vd-err" &
+vd-engine create 1800 1169 --hold >"$TMP/vd-id" 2>"$TMP/vd-err" &
 for i in $(seq 1 30); do [ -s "$TMP/vd-id" ] && break; sleep 0.2; done
 VIRTUAL_ID=$(cat "$TMP/vd-id")    # e.g. 22; the loop covers WindowServer's up-to-3s attach window
 ENGINE_PID=$!

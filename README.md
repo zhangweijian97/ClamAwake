@@ -95,12 +95,12 @@ check=lid_sleep result=pass detail=SleepDisabled=1 (lid-close sleep disabled)
 ### 第 3 步：启动引擎（前台，别关这个终端）
 
 ```sh
-./vd-engine create 1800 1169 --hidpi --hold
+./vd-engine create 1800 1169 --hold
 ```
 
-发生了什么：一块 1800×1169（像素 3600×2338）的虚拟屏挂进系统；stdout 打印它的屏 id（如 `22`），stderr 打印诊断；随后进程停在前台持有这块屏——**Ctrl-C 或关掉终端，屏就没了**。
+发生了什么：一块 1800×1169（像素同 1800×1169，非 HiDPI）的虚拟屏挂进系统；stdout 打印它的屏 id（如 `22`），stderr 打印诊断；随后进程停在前台持有这块屏——**Ctrl-C 或关掉终端，屏就没了**。
 
-（1800 1169 是常见 MacBook 内屏的逻辑分辨率；`--hidpi` 让像素翻倍进 HiDPI 档。想省事可换 `1920 1080`。）
+（1800 1169 是常见 MacBook 内屏的逻辑分辨率。不传 `--hidpi`：合盖后这块画布是整机唯一显示器，WindowServer 合成量随像素数走，非 HiDPI 让合盖态负载降到 HiDPI 的 1/4——保活没人看画面，不需要 HiDPI。想省事可换 `1920 1080`。）
 
 ### 第 4 步：合盖
 
@@ -169,11 +169,13 @@ caffeinate -d &
 ### 合盖不睡眠配方
 
 ```sh
-vd-engine create 1800 1169 --hidpi --hold &
+vd-engine create 1800 1169 --hold &
 caffeinate -d &
 ```
 
 之后合盖：屏幕熄灭，机器继续运行，视觉采集不受影响。解除时结束引擎进程（Ctrl-C 或 `kill`），再跑 `caffeinate -u -t 3` 唤醒显示器。
+
+画布刻意不传 `--hidpi`（像素 1800×1169，不是 3600×2338）：合盖后它是整机唯一显示器，WindowServer 合成量随像素数走，非 HiDPI 把合盖态负载降到 HiDPI 的 1/4，逻辑布局不变。应用内置档位同此（0.3.9 起）。
 
 ### 在 DeepSeek Harness 里用（插件形态）
 
@@ -284,7 +286,7 @@ stdout 逐行 `check=<key> result=<pass|warn|fail> detail=<…>`，按 result �
 
 ```sh
 # 1) 建屏并常驻持有。stdout 打印屏 id（已 fflush，重定向到文件可即时读到）；stderr 打印诊断。
-vd-engine create 1800 1169 --hidpi --hold >"$TMP/vd-id" 2>"$TMP/vd-err" &
+vd-engine create 1800 1169 --hold >"$TMP/vd-id" 2>"$TMP/vd-err" &
 for i in $(seq 1 30); do [ -s "$TMP/vd-id" ] && break; sleep 0.2; done
 VIRTUAL_ID=$(cat "$TMP/vd-id")    # 例：22；等待循环兜 WindowServer 挂屏的最多 3s
 ENGINE_PID=$!
