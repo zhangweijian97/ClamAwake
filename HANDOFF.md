@@ -163,3 +163,7 @@ launchd 那一支没落地也无需落地——同一条用户价值（重启后
 - **install.sh 无参数=下载 Release latest 的坑**：0.3.8 未发版时无参数跑 install.sh 会把 v0.3.7 装回来（降级）。发版前本地测试必须传本地 DMG 路径（`sh scripts/install.sh dist/ClamAwake.dmg`）。
 - **mode/quit 现状确认（代码级）**：guardPrompt 只认 start/stop/toggle——mode 切换与 quit 撤闸/补闸弹窗前无预告（不经两拍）。是否纳入两拍=改进候选，留后续判断。
 - 终态读数：0.3.8 装机（Info.plist=0.3.8+usage 两拍教学句+readme 完整输出），保活恢复 running/protecting=yes/sleep_guard=on。
+
+## 画布降档 0.3.9（2026-11-29，goal-40dafe）
+
+合盖后画布成整机唯一显示器，WindowServer 合成量∝像素数，HiDPI 的 3600×2338 让 WS 恒定满核（~1.06 核）过热（11-28 00:19 阶跃起 33+ 小时）。**定案=去 --hidpi**：物理像素 1800×1169（1/4），逻辑布局不变，画布无人眼看。commit c28fb21（六文件：spawn 参数/版本三处/README 中英）；本机已装 0.3.9 并重启引擎（进程参数无 --hidpi、独立态 CG 读回 1800×1169 hidpi=false）。同批：deploy plist 去 --hidpi、构建/vd-engine 重建同步（ swiftc -O src/vd-engine.swift -o 构建/vd-engine）。**验证即实验**：明早读 thermal 夜段读数——合盖态 WS 预期 106%→~25-30%；若仍 ~106%＝假设错，回滚 c28fb21 另归因。遗留两小缺陷另建卡跟踪（quit 后进程不退只能 kill -9、guard 日志「HiDPI」后缀硬编码）。调查依据：调查/画布渲染勘察与实验设计-20261129.md。
