@@ -51,14 +51,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// SIGINT / SIGTERM（kill、launchd 关停）也走清理路径：先停引擎子进程（屏随进程消失）再退出
+    /// SIGINT / SIGTERM（kill、launchd 关停）走完整退出路径：停引擎 + 撤闸（若在）+ 进程退出。
+    /// 0.3.10 三点（quit 挂死修复配套，最小复现实证）：
+    /// ① handler 跑在主队列排水内——terminate 排 run loop 不排主队列，否则 AppKit 对 .terminateLater
+    ///    的嵌套等待会饿死排在主队列上的回话（同 quit 路径的自死锁，kill -TERM 假装被忽略）；
+    /// ② 首个信号起 10s 兜底 exit(0)（全局队列，任何排水状态都可达）——电池档撤闸要弹授权窗，
+    ///    无人在场时窗口没人答，兜底保证 kill -TERM 进程必死；免弹路径与有人应答时远快于 10s；
+    /// ③ SIGINT+SIGTERM 同到只走一次：重复 terminate 只会重入 shouldTerminate 叠等待，无意义。
     private func installSignalHandlers() {
+        var signaled = false
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
+                guard !signaled else { return }
+                signaled = true
+                // 先标记收尾再停引擎：phase 沿（关侧）不再触发撤闸，闸的收尾全部由
+                // prepareForTermination 接管（含授权窗等待与退出回话）
+                self.statusBar.beginTermination()
                 EngineController.shared.stop()
-                exit(0)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 10) { exit(0) }
+                RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
             }
             source.resume()
             signalSources.append(source)
@@ -73,6 +86,15 @@ final class StatusBarController: NSObject {
     private let sleepGuard = SleepGuardManager()
     private var statusItem: NSStatusItem?
     private var cancellables: Set<AnyCancellable> = []
+
+    /// 退出收尾已启动（quit/信号路径共用，见 beginTermination）：phase 沿的关侧不再触发撤闸。
+    private var isTerminating = false
+
+    /// 标记退出收尾开始。信号 handler 在停引擎之前调用（先于 phase 沿到达）；
+    /// prepareForTermination 开头也调用（菜单 quit 无信号路径）。
+    func beginTermination() {
+        isTerminating = true
+    }
 
     // MARK: - 电源状态（IOPS）：保活中 + 电池供电 + 插电档 = 插电档挡不住合盖，给护栏
     private var powerSource: CFRunLoopSource?
@@ -146,7 +168,10 @@ final class StatusBarController: NSObject {
                     // 进入 running 才补闸：建屏失败不弹（开保活＝此时才真正兑现「合盖不睡」）
                     self.pullGuardIfNeeded()
                 } else if wasActive, nowInactive {
-                    self.releaseGuardIfNeeded()
+                    // 退出收尾期间不沿触发撤闸：闸的收尾由 prepareForTermination 接管
+                    // （含授权窗等待与退出回话）；沿再排一份撤闸会把「用户取消也照退」
+                    // 变成再弹一次授权窗的重试
+                    if !isTerminating { self.releaseGuardIfNeeded() }
                 }
             }
             .store(in: &cancellables)
@@ -322,6 +347,7 @@ final class StatusBarController: NSObject {
 
     /// 退出前收尾：停引擎 + 撤闸（若在），授权结果落定后回调（quit 路径用它挂起退出）。
     func prepareForTermination(_ completion: @escaping () -> Void) {
+        beginTermination()
         engine.stop()
         if sleepGuard.isApplying {
             // 有写入在飞（刚开保活弹的授权窗）：等它落定再按结果撤——授权成立就撤，用户取消则本就无闸
@@ -401,7 +427,11 @@ final class StatusBarController: NSObject {
             setKeepAliveMode(.battery)
             return statusReport()
         case "quit":
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            // terminate 必须排在 run loop 上，不能排主队列：AppKit 对 .terminateLater 会在「主队列
+            // 排水」内部再套一层事件循环等回话，而排水不可重入——排在主队列的 reply 永远排不上水，
+            // quit 自死锁（0.3.8/0.3.9 的 quit 不退 + SIGTERM 被忽略同根；最小复现实证）。
+            // run loop block 由嵌套循环正常服务，回话（主队列 block）在等待期内照常排水。
+            RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
             return "bye"
         default:
             return "error=未知命令 \(request)"
@@ -506,7 +536,7 @@ final class StatusBarController: NSObject {
         let quit = NSMenuItem(title: "退出 ClamAwake", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-        menu.addItem(caption("ClamAwake v0.3.9"))
+        menu.addItem(caption("ClamAwake v0.3.10"))
         return menu
     }
 

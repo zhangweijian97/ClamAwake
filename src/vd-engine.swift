@@ -57,7 +57,7 @@ import Darwin
 
 /// 引擎版本：与 ClamAwake 应用版本对齐（build-app.sh 的 APP_VERSION）。
 /// DSH 插件装载时读 `vd-engine version` 与包内声明比对，用于发现「应用与插件的引擎不同步」。
-let engineVersion = "0.3.9"
+let engineVersion = "0.3.10"
 
 // MARK: - 用法与退出码
 
@@ -551,6 +551,13 @@ final class ModeGuardContext {
         DispatchQueue.getSpecific(key: queueKey) != nil
     }
 
+    /// 目标模式是否 HiDPI：startModeGuard 构造 ctx 时像素 = hidpi ? 点数×2 : 点数，
+    /// 倍数关系即 hidpi 标志（ctx 不另存布尔，从目标分辨率推导，不与配置漂移）。
+    /// 日志后缀用它生成（「HiDPI」写死会让 1x 档的日志误导读数）。
+    var targetIsHiDPI: Bool {
+        targetPixelsW == targetPointsW * 2 && targetPixelsH == targetPointsH * 2
+    }
+
     func guardLog(_ message: String) {
         let now = Date()
         let timeFormatter = DateFormatter()
@@ -899,7 +906,7 @@ private func verifyAndRestore(ctx: ModeGuardContext) {
         return
     }
     if modeMatchesTarget(current, ctx: ctx) {
-        ctx.guardLog("模式正常 \(ctx.targetPointsW)x\(ctx.targetPointsH) HiDPI，不动作")
+        ctx.guardLog("模式正常 \(ctx.targetPointsW)x\(ctx.targetPointsH)\(ctx.targetIsHiDPI ? " HiDPI" : "")，不动作")
         return
     }
     let observed = current.map { "\($0.pointsWidth)x\($0.pointsHeight) 像素\($0.pixelsWidth)x\($0.pixelsHeight)" } ?? "?"
@@ -922,7 +929,7 @@ private func verifyAndRestore(ctx: ModeGuardContext) {
         usleep(200_000)
     }
     if verified {
-        ctx.guardLog("检测到分辨率偏离目标（当前 \(observed)），已重设回 \(ctx.targetPointsW)x\(ctx.targetPointsH) HiDPI，读回验证通过")
+        ctx.guardLog("检测到分辨率偏离目标（当前 \(observed)），已重设回 \(ctx.targetPointsW)x\(ctx.targetPointsH)\(ctx.targetIsHiDPI ? " HiDPI" : "")，读回验证通过")
     } else {
         let after = currentMode(ctx.displayID).map { "\($0.pointsWidth)x\($0.pointsHeight)" } ?? "?"
         ctx.guardLog("检测到分辨率偏离目标（当前 \(observed)），已发出重设请求，但读回仍是 \(after)——重设未生效，需人工核查")

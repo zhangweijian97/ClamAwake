@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 APP="$DIST/ClamAwake.app"
-APP_VERSION="0.3.9"
+APP_VERSION="0.3.10"
 
 # 版本对账闸（0.3.8 实装发现：引擎版本常量独立定义在 src/vd-engine.swift，bump 时易漏）
 ENGINE_VERSION=$(grep -m1 'let engineVersion' "$ROOT/src/vd-engine.swift" | sed 's/.*= *"\(.*\)"/\1/')
@@ -57,7 +57,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key>
 	<string>${APP_VERSION}</string>
 	<key>CFBundleVersion</key>
-	<string>9</string>
+	<string>10</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
