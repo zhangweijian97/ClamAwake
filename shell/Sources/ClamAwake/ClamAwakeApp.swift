@@ -90,6 +90,17 @@ final class StatusBarController: NSObject {
     /// 退出收尾已启动（quit/信号路径共用，见 beginTermination）：phase 沿的关侧不再触发撤闸。
     private var isTerminating = false
 
+    // MARK: - 自动停止（电量阈值 / 热压力 / 倒计时，见 StopRules.swift）
+    private var safetyTimer: Timer?
+    private var countdownDeadline: TimeInterval?   // 单调时钟（ProcessInfo.systemUptime 秒）
+    private var lastAutoStop: AutoStopReason?
+    private var lastAutoStopHuman: String?
+    private var thermalObserver: NSObjectProtocol?
+    /// 自动停止路径的 phase 沿不再触发撤闸：不在无人值守时弹管理员授权窗（闸残留由菜单出口/下次关闭收）
+    private var skipNextReleaseOnInactive = false
+    /// lastAutoStop 是预检拒开原因（非自动停止）——菜单据此显示「未开启」
+    private var lastStopWasPreflight = false
+
     /// 标记退出收尾开始。信号 handler 在停引擎之前调用（先于 phase 沿到达）；
     /// prepareForTermination 开头也调用（菜单 quit 无信号路径）。
     func beginTermination() {
@@ -101,16 +112,7 @@ final class StatusBarController: NSObject {
 
     /// 当前是否在用电池（无电池设备/读不到按接电处理）
     static var onBattery: Bool {
-        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-            return false
-        }
-        for ps in sources {
-            guard let desc = IOPSGetPowerSourceDescription(snapshot, ps)?.takeUnretainedValue() as? [String: Any],
-                  let state = desc[kIOPSPowerSourceStateKey] as? String else { continue }
-            if state == kIOPSBatteryPowerValue { return true }
-        }
-        return false
+        SystemSampler.batteryStatus().onBattery
     }
 
     /// 电源状态护栏：保活开着 + 电池 + 插电档 → 图标警示 + 菜单一键换档
@@ -166,12 +168,21 @@ final class StatusBarController: NSObject {
                 lastPhase = phase
                 if nowRunning, !wasRunning {
                     // 进入 running 才补闸：建屏失败不弹（开保活＝此时才真正兑现「合盖不睡」）
-                    self.pullGuardIfNeeded()
+                    // 先核对当前仍在保护：若这条历史 .running 沿迟于自动停止到达（相位已是 stopped），不再补闸/开监控
+                    if self.engine.isProtecting {
+                        self.pullGuardIfNeeded()
+                        self.startSafetyMonitoring()
+                    }
                 } else if wasActive, nowInactive {
                     // 退出收尾期间不沿触发撤闸：闸的收尾由 prepareForTermination 接管
                     // （含授权窗等待与退出回话）；沿再排一份撤闸会把「用户取消也照退」
                     // 变成再弹一次授权窗的重试
-                    if !isTerminating { self.releaseGuardIfNeeded() }
+                    self.stopSafetyMonitoring()
+                    if self.skipNextReleaseOnInactive {
+                        self.skipNextReleaseOnInactive = false
+                    } else if !isTerminating {
+                        self.releaseGuardIfNeeded()
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -181,13 +192,21 @@ final class StatusBarController: NSObject {
         let callback: IOPowerSourceCallbackType = { context in
             guard let context else { return }
             let controller = Unmanaged<StatusBarController>.fromOpaque(context).takeUnretainedValue()
-            DispatchQueue.main.async { controller.refreshIcon() }
+            DispatchQueue.main.async {
+                controller.refreshIcon()
+                controller.evaluateSafety()
+            }
         }
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let src = IOPSNotificationCreateRunLoopSource(callback, ctx)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
             powerSource = src
         }
+
+        // 热压力变化即时评估（另有 5s 轮询兜底）
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.evaluateSafety() }
     }
 
     private func refreshIcon() {
@@ -267,6 +286,24 @@ final class StatusBarController: NSObject {
     /// 开保活的唯一入口（菜单/右键/CLI/启动恢复共用）：只动引擎与持久化；
     /// 闸由 phase 变化沿补（进入 running 时，见 install()），建屏失败就不弹授权。
     private func startKeepAlive() {
+        // 已开/启动中 = 空操作（引擎 start 幂等；不跑预检、不清 lastAutoStop、不发通知）
+        guard !keepAliveOn else { return }
+        lastAutoStop = nil
+        lastAutoStopHuman = nil
+        lastStopWasPreflight = false
+        // 开启前预检：电量/热压力已越线时不启动——不建屏、不弹上闸授权；写明原因供 status/菜单读
+        if let reason = preflightStopReason() {
+            let rules = stopRules
+            let sample = sampleNow(deadline: nil)
+            lastAutoStop = reason
+            lastAutoStopHuman = Self.autoStopHumanText(reason: reason, sample: sample, rules: rules)
+            lastStopWasPreflight = true
+            // 被拒的开启尝试不保留两拍预告标记——条件恢复后的下一拍必须重新预告，不能直接弹授权窗
+            ControlAuth.consume()
+            ShellEventLog.append("start-blocked reason=\(reason.rawValue) \(Self.autoStopDetail(reason: reason, sample: sample, rules: rules))")
+            Self.postNotification(title: "ClamAwake 未开启", body: lastAutoStopHuman ?? "")
+            return
+        }
         engine.start()
         UserDefaults.standard.set(true, forKey: "resumeKeepAliveOnLaunch")
     }
@@ -323,6 +360,125 @@ final class StatusBarController: NSObject {
         sleepGuard.refresh()
         if sleepGuard.isEnabled {
             sleepGuard.setEnabled(false)
+        }
+    }
+
+    // MARK: - 自动停止（电量阈值 / 热压力 / 倒计时）
+
+    private var stopRules: StopRules {
+        get { StopRules.load(from: .standard) }
+        set { newValue.save(to: .standard) }
+    }
+
+    /// 配置变化统一入口：持久化 → 运行中改倒计时按新时长重计 → 立即重评（可能马上触发）
+    private func applyStopRules(_ newRules: StopRules) {
+        let old = stopRules
+        stopRules = newRules
+        if newRules.countdownMinutes != old.countdownMinutes, engine.isProtecting {
+            countdownDeadline = newRules.countdownMinutes > 0
+                ? ProcessInfo.processInfo.systemUptime + Double(newRules.countdownMinutes) * 60 : nil
+        }
+        if engine.isProtecting { evaluateSafety() }
+    }
+
+    /// 保活进入 running 时开始监控：按规则设倒计时起点，起 5s 轮询，并立刻评估一次
+    private func startSafetyMonitoring() {
+        stopSafetyMonitoring()
+        let minutes = stopRules.countdownMinutes
+        countdownDeadline = minutes > 0
+            ? ProcessInfo.processInfo.systemUptime + Double(minutes) * 60 : nil
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            self?.evaluateSafety()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        safetyTimer = timer
+        // 建屏成立这一拍就评：热压力/电量在开启前已越线时立刻停（倒计时此刻刚起算，不会命中）
+        DispatchQueue.main.async { [weak self] in self?.evaluateSafety() }
+    }
+
+    private func stopSafetyMonitoring() {
+        safetyTimer?.invalidate()
+        safetyTimer = nil
+        countdownDeadline = nil
+    }
+
+    private func sampleNow(deadline: TimeInterval?) -> StopSample {
+        let battery = SystemSampler.batteryStatus()
+        return StopSample(
+            onBattery: battery.onBattery,
+            batteryPercent: battery.percent,
+            thermal: SystemSampler.thermalLevel(),
+            now: ProcessInfo.processInfo.systemUptime,
+            countdownDeadline: deadline
+        )
+    }
+
+    /// 开启前预检只看电量与热压力（倒计时从进入 running 才起算）
+    private func preflightStopReason() -> AutoStopReason? {
+        StopPolicy.evaluate(rules: stopRules, sample: sampleNow(deadline: nil))
+    }
+
+    /// 运行中评估；命中则自动停止并写读数（日志 + 菜单 + status）
+    private func evaluateSafety() {
+        guard engine.isProtecting else { return }
+        let rules = stopRules
+        let sample = sampleNow(deadline: countdownDeadline)
+        guard let reason = StopPolicy.evaluate(rules: rules, sample: sample) else { return }
+        performAutoStop(reason: reason, sample: sample, rules: rules)
+    }
+
+    private func performAutoStop(reason: AutoStopReason, sample: StopSample, rules: StopRules) {
+        guard engine.isProtecting else { return }
+        lastAutoStop = reason
+        lastAutoStopHuman = Self.autoStopHumanText(reason: reason, sample: sample, rules: rules)
+        lastStopWasPreflight = false
+        stopSafetyMonitoring()
+        ShellEventLog.append("auto-stop reason=\(reason.rawValue) \(Self.autoStopDetail(reason: reason, sample: sample, rules: rules))")
+        // 先停引擎、清恢复键：虚拟屏消失、caffeinate 退出。
+        // 电池档的禁睡闸不在这里弹授权窗（无人值守时窗无人应答）：phase 沿的撤闸被跳过，
+        // 闸保留为残留，菜单既有「恢复系统睡眠默认」出口/下次手动停止再收——文档如实写明此边界。
+        skipNextReleaseOnInactive = true
+        finishStop()
+        Self.postNotification(title: "ClamAwake 已自动停止", body: lastAutoStopHuman ?? "")
+    }
+
+    static func autoStopDetail(reason: AutoStopReason, sample: StopSample, rules: StopRules) -> String {
+        switch reason {
+        case .battery:
+            return "battery_percent=\(sample.batteryPercent.map(String.init) ?? "unknown") threshold=\(rules.batteryStopPercent)"
+        case .thermal:
+            return "thermal=\(sample.thermal.name)"
+        case .countdown:
+            return "countdown_minutes=\(rules.countdownMinutes)"
+        }
+    }
+
+    static func autoStopHumanText(reason: AutoStopReason, sample: StopSample, rules: StopRules) -> String {
+        switch reason {
+        case .battery:
+            return "电量 \(sample.batteryPercent.map(String.init) ?? "?")% 已到停止阈值 \(rules.batteryStopPercent)%"
+        case .thermal:
+            return "设备温度偏高（热压力 \(sample.thermal.name)）"
+        case .countdown:
+            return "倒计时 \(rules.countdownMinutes) 分钟已到"
+        }
+    }
+
+    /// best-effort 用户通知：失败不影响停止本身（不重试、不阻塞主线程）
+    static func postNotification(title: String, body: String) {
+        func escape(_ text: String) -> String {
+            text.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        let script = "display notification \"\(escape(body))\" with title \"\(escape(title))\""
+        DispatchQueue.global(qos: .utility).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try? process.run()
+            process.waitUntilExit()
         }
     }
 
@@ -392,6 +548,8 @@ final class StatusBarController: NSObject {
         if wantsStart {
             // 已开/启动中 = 空操作（引擎 start 幂等，无 phase 沿就不补闸）
             guard !keepAliveOn, !sleepGuard.isEnabled else { return nil }
+            // 预检会拒开（电量/热压力已越线）：不会弹窗，别进两拍
+            guard preflightStopReason() == nil else { return nil }
             return "即将弹出管理员授权窗：请先告知用户「输密码以允许合盖不睡眠」，用户准备好后重新执行本命令"
         }
         // 关：闸在（或写入在途）才要授权撤闸；闸不在 = 直接停，无弹窗
@@ -425,6 +583,38 @@ final class StatusBarController: NSObject {
             return statusReport()
         case "mode battery":
             setKeepAliveMode(.battery)
+            return statusReport()
+        case "battery-stop on", "battery-stop off":
+            var rules = stopRules
+            rules.batteryStopEnabled = request.hasSuffix("on")
+            applyStopRules(rules)
+            return statusReport()
+        case "thermal-stop on", "thermal-stop off":
+            var rules = stopRules
+            rules.thermalStopEnabled = request.hasSuffix("on")
+            applyStopRules(rules)
+            return statusReport()
+        case "countdown off":
+            var rules = stopRules
+            rules.countdownMinutes = 0
+            applyStopRules(rules)
+            return statusReport()
+        case let req where req.hasPrefix("battery-stop "):
+            guard let pct = Int(req.dropFirst("battery-stop ".count)), StopRules.validBatteryPercent(pct) else {
+                return "error=电量阈值需在 \(StopRules.batteryStopPercentRange.lowerBound)-\(StopRules.batteryStopPercentRange.upperBound) 之间"
+            }
+            var rules = stopRules
+            rules.batteryStopPercent = pct
+            rules.batteryStopEnabled = true
+            applyStopRules(rules)
+            return statusReport()
+        case let req where req.hasPrefix("countdown "):
+            guard let minutes = Int(req.dropFirst("countdown ".count)), StopRules.validCountdownMinutes(minutes) else {
+                return "error=倒计时分钟需在 \(StopRules.countdownMinutesRange.lowerBound)-\(StopRules.countdownMinutesRange.upperBound) 之间（关闭用 countdown off）"
+            }
+            var rules = stopRules
+            rules.countdownMinutes = minutes
+            applyStopRules(rules)
             return statusReport()
         case "quit":
             // terminate 必须排在 run loop 上，不能排主队列：AppKit 对 .terminateLater 会在「主队列
@@ -463,14 +653,29 @@ final class StatusBarController: NSObject {
         lines.append("sleep_guard=\(sleepGuard.isEnabled ? "on" : "off")")
         lines.append("mode=\(keepAliveMode.rawValue)")
         lines.append("power=\(Self.onBattery ? "battery" : "ac")")
+        let rules = stopRules
+        lines.append("battery_stop=\(rules.batteryStopEnabled ? "\(rules.batteryStopPercent)" : "off")")
+        lines.append("thermal_stop=\(rules.thermalStopEnabled ? "on" : "off")")
+        lines.append("countdown=\(rules.countdownMinutes > 0 ? "\(rules.countdownMinutes)" : "off")")
+        if engine.isProtecting, let deadline = countdownDeadline {
+            let remain = max(0, Int(deadline - ProcessInfo.processInfo.systemUptime))
+            lines.append("countdown_remaining=\(remain)")
+        } else {
+            lines.append("countdown_remaining=")
+        }
+        lines.append("last_auto_stop=\(lastAutoStop?.rawValue ?? "")")
         return lines.joined(separator: "\n")
     }
 
     // MARK: - 菜单（每次打开现算快照）
 
+    /// 测试接缝：构造真实菜单对象供单测核对结构/勾选态与 action 路径（不弹菜单）
+    func buildMenuForTesting() -> NSMenu { buildMenu() }
+
     private func buildMenu() -> NSMenu {
         sleepGuard.refresh()          // pmset 读数实时刷新（不碰 lastError）
         login.syncStatus()            // 系统设置里改过登录项也能反映出来
+        let currentRules = stopRules
 
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -481,6 +686,14 @@ final class StatusBarController: NSObject {
         }
         if let message = login.lastError { menu.addItem(caption(message)) }
         if let message = sleepGuard.lastError { menu.addItem(caption(message)) }
+        if let reason = lastAutoStop {
+            let human = lastAutoStopHuman ?? reason.rawValue
+            menu.addItem(caption(lastStopWasPreflight ? "上次未开启：\(human)" : "上次自动停止：\(human)"))
+        }
+        if engine.isProtecting, let deadline = countdownDeadline {
+            let remain = max(0, Int(deadline - ProcessInfo.processInfo.systemUptime))
+            menu.addItem(caption("倒计时剩余：\(remain / 60) 分 \(remain % 60) 秒"))
+        }
         if sleepGuard.isEnabled {
             menu.addItem(caption("系统级禁睡：开"))
             // 两种异常残留给恢复出口：插电档本不该有闸；保活没在跑时闸该随保活已经撤掉
@@ -519,6 +732,9 @@ final class StatusBarController: NSObject {
         menu.addItem(pluggedItem)
         menu.addItem(.separator())
 
+        menu.addItem(buildAutoStopRoot(rules: currentRules))
+        menu.addItem(.separator())
+
         let startAtLogin = NSMenuItem(title: "开机自启", action: #selector(toggleLaunchItem), keyEquivalent: "")
         startAtLogin.target = self
         startAtLogin.state = login.isEnabled ? .on : .off
@@ -536,7 +752,7 @@ final class StatusBarController: NSObject {
         let quit = NSMenuItem(title: "退出 ClamAwake", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-        menu.addItem(caption("ClamAwake v0.3.10"))
+        menu.addItem(caption("ClamAwake v0.3.11"))
         return menu
     }
 
@@ -597,6 +813,90 @@ final class StatusBarController: NSObject {
     @objc private func choosePluggedMode() { setKeepAliveMode(.plugged) }
 
     @objc private func chooseBatteryMode() { setKeepAliveMode(.battery) }
+
+    // MARK: - 自动停止子菜单（每次打开现算快照）
+
+    private func buildAutoStopRoot(rules: StopRules) -> NSMenuItem {
+        let root = NSMenuItem(title: "自动停止", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        let batteryToggle = NSMenuItem(title: "电量低时停止（仅用电池时）",
+                                       action: #selector(toggleBatteryStop), keyEquivalent: "")
+        batteryToggle.target = self
+        batteryToggle.state = rules.batteryStopEnabled ? .on : .off
+        sub.addItem(batteryToggle)
+
+        let percentItem = NSMenuItem(title: "停止电量", action: nil, keyEquivalent: "")
+        let percentMenu = NSMenu()
+        percentMenu.autoenablesItems = false
+        var percentPresets = StopRules.batteryPresets
+        if !percentPresets.contains(rules.batteryStopPercent) { percentPresets.append(rules.batteryStopPercent) }
+        for pct in percentPresets.sorted() {
+            let item = NSMenuItem(title: "\(pct)%", action: #selector(chooseBatteryStopPercent(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pct
+            item.state = rules.batteryStopPercent == pct ? .on : .off
+            percentMenu.addItem(item)
+        }
+        percentItem.submenu = percentMenu
+        sub.addItem(percentItem)
+
+        let thermalItem = NSMenuItem(title: "过热时停止",
+                                     action: #selector(toggleThermalStop), keyEquivalent: "")
+        thermalItem.target = self
+        thermalItem.state = rules.thermalStopEnabled ? .on : .off
+        sub.addItem(thermalItem)
+
+        let countdownItem = NSMenuItem(title: "倒计时", action: nil, keyEquivalent: "")
+        let countdownMenu = NSMenu()
+        countdownMenu.autoenablesItems = false
+        var countdownPresets = StopRules.countdownPresets
+        if rules.countdownMinutes > 0 && !countdownPresets.contains(rules.countdownMinutes) {
+            countdownPresets.append(rules.countdownMinutes)
+        }
+        for minutes in countdownPresets {
+            let item = NSMenuItem(title: minutes == 0 ? "关闭" : "\(minutes) 分钟",
+                                  action: #selector(chooseCountdown(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = minutes
+            item.state = rules.countdownMinutes == minutes ? .on : .off
+            countdownMenu.addItem(item)
+        }
+        countdownItem.submenu = countdownMenu
+        sub.addItem(countdownItem)
+
+        root.submenu = sub
+        return root
+    }
+
+    @objc private func toggleBatteryStop() {
+        var rules = stopRules
+        rules.batteryStopEnabled.toggle()
+        applyStopRules(rules)
+    }
+
+    @objc private func chooseBatteryStopPercent(_ sender: NSMenuItem) {
+        guard let pct = sender.representedObject as? Int else { return }
+        var rules = stopRules
+        rules.batteryStopPercent = StopRules.clampedBatteryPercent(pct)
+        rules.batteryStopEnabled = true
+        applyStopRules(rules)
+    }
+
+    @objc private func toggleThermalStop() {
+        var rules = stopRules
+        rules.thermalStopEnabled.toggle()
+        applyStopRules(rules)
+    }
+
+    @objc private func chooseCountdown(_ sender: NSMenuItem) {
+        guard let minutes = sender.representedObject as? Int,
+              minutes == 0 || StopRules.validCountdownMinutes(minutes) else { return }
+        var rules = stopRules
+        rules.countdownMinutes = minutes
+        applyStopRules(rules)
+    }
 
     @objc private func switchToBatteryMode() {
         setKeepAliveMode(.battery)

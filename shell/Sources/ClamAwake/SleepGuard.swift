@@ -15,7 +15,19 @@ final class SleepGuardManager: ObservableObject {
     @Published private(set) var isApplying: Bool = false
     @Published var lastError: String?
 
+    /// 测试钩子（仅 CLAMAWAKE_TEST_SLEEP_GUARD=on|off 时生效）：假闸状态，不读写系统 pmset、不弹 osascript。
+    /// nil = 生产路径（真实 pmset）。
+    private static var fakeGate: Bool? = {
+        guard let raw = ProcessInfo.processInfo.environment["CLAMAWAKE_TEST_SLEEP_GUARD"] else { return nil }
+        switch raw {
+        case "on": return true
+        case "off": return false
+        default: return nil
+        }
+    }()
+
     func refresh() {
+        if let fake = Self.fakeGate { isEnabled = fake; return }
         isEnabled = Self.readSleepDisabled()
     }
 
@@ -50,6 +62,16 @@ final class SleepGuardManager: ObservableObject {
     private var pendingWhenDone: (() -> Void)?
 
     func setEnabled(_ on: Bool, whenDone: (() -> Void)? = nil) {
+        // 测试钩子：假闸只改内存态并回调（同步模拟落定），绝不触发真实授权窗
+        if Self.fakeGate != nil {
+            refresh()
+            if isEnabled == on { whenDone?(); return }
+            Self.fakeGate = on
+            isEnabled = on
+            lastError = nil
+            whenDone?()
+            return
+        }
         if isApplying {
             pendingTarget = on
             if let whenDone { pendingWhenDone = whenDone }

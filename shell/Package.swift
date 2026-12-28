@@ -9,6 +9,11 @@ let package = Package(
         .executableTarget(
             name: "ClamAwake",
             path: "Sources/ClamAwake"
+        ),
+        .testTarget(
+            name: "ClamAwakeTests",
+            dependencies: ["ClamAwake"],
+            path: "Tests/ClamAwakeTests"
         )
     ]
 )

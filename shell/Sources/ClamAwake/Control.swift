@@ -12,7 +12,13 @@
 import Foundation
 
 enum ControlChannel {
-    static let portName = "com.clamawake.app.control"
+    /// 默认端口名；测试实例可用 CLAMAWAKE_TEST_PORT 覆盖（仅测试环境变量，生产不设）
+    static var portName: String {
+        if let override = ProcessInfo.processInfo.environment["CLAMAWAKE_TEST_PORT"], !override.isEmpty {
+            return override
+        }
+        return "com.clamawake.app.control"
+    }
 }
 
 /// 两拍授权预告（goal-1e0095）：会弹管理员授权窗的命令，第一拍只回预告、不执行——
@@ -114,12 +120,15 @@ enum ControlCLI {
     static let usageText = """
     用法: ClamAwake <命令>
     ★ 智能体：动手前先跑 `ClamAwake readme`（智能体说明书）
-      status                打印当前状态（phase/protecting/display_id/login/sleep_guard/mode/power）
+     status                打印当前状态（phase/protecting/display_id/login/sleep_guard/mode/power）
       start [--wait]        开启合盖不睡眠（--wait 等到建屏完成或失败再返回）
       stop                  停止合盖不睡眠
       toggle                切换合盖不睡眠（同鼠标右键）
       login on|off          开机自启
       mode plugged|battery  合盖不睡眠范围（plugged=只在充电时不睡；battery=任何情况都不睡（开关时各需一次管理员授权，闸已在时免弹））
+      battery-stop on|off|<5-95>  电量低时自动停止（默认 20%，仅用电池时生效）
+      thermal-stop on|off         过热时自动停止（默认开，热压力 serious 及以上）
+      countdown off|0|<1-1440>   倒计时自动停止（分钟；开启保活时起算；运行中改值重新计时）
       quit                  退出 app
       readme                输出智能体说明书（agent 材料与边界；纯本地输出）
     说明：命令发给正在运行的 ClamAwake.app；未运行时自动先拉起（除 quit 外，readme 纯本地输出）。battery 档开关首跑返回退出码 5（授权预告），转达用户后重跑生效。
@@ -155,6 +164,40 @@ enum ControlCLI {
                 return 2
             }
             command = "mode \(target)"
+        case "battery-stop":
+            guard args.count >= 2 else {
+                FileHandle.standardError.write(Data((usageText + "\n").utf8))
+                return 2
+            }
+            let value = args[1]
+            if value == "on" || value == "off" {
+                command = "battery-stop \(value)"
+            } else if let percent = Int(value), StopRules.validBatteryPercent(percent) {
+                command = "battery-stop \(percent)"
+            } else {
+                FileHandle.standardError.write(Data((usageText + "\n").utf8))
+                return 2
+            }
+        case "thermal-stop":
+            guard args.count >= 2, ["on", "off"].contains(args[1]) else {
+                FileHandle.standardError.write(Data((usageText + "\n").utf8))
+                return 2
+            }
+            command = "thermal-stop \(args[1])"
+        case "countdown":
+            guard args.count >= 2 else {
+                FileHandle.standardError.write(Data((usageText + "\n").utf8))
+                return 2
+            }
+            let value = args[1]
+            if value == "off" || value == "0" {
+                command = "countdown off"
+            } else if let minutes = Int(value), StopRules.validCountdownMinutes(minutes) {
+                command = "countdown \(minutes)"
+            } else {
+                FileHandle.standardError.write(Data((usageText + "\n").utf8))
+                return 2
+            }
         case "quit":
             command = "quit"
         case "readme":
