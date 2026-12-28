@@ -8,6 +8,8 @@ With the lid closed, the machine keeps running AI tasks and long jobs — and th
 
 > **For agents**: skip to [For AI agents](#for-ai-agents) — it is the executable path (install → decide → verify → clean up); you don't need the rest of this manual.
 
+Docs: [Architecture](docs/ARCHITECTURE.md) · [Acceptance](docs/ACCEPTANCE.md) · [Distribution](docs/DISTRIBUTION.md) · [Maintenance](docs/MAINTENANCE.md) · [Security & vulnerability reporting](SECURITY.md)
+
 ## The problem
 
 Close a MacBook's lid and macOS goes to sleep by default — AI tasks, builds, downloads, all interrupted. Keeping the machine awake with the display asleep doesn't work either: once the screen goes dark, screenshot-based visual capture gets a pure black frame.
@@ -31,7 +33,43 @@ Click the menu bar icon → "Start Lid-Closed No-Sleep", done. From then on, clo
 - To uninstall: quit the app, then move ClamAwake from Applications to the Trash. No leftovers. If you chose "Never sleep", switch to "Only when plugged in" before uninstalling (this removes the system-level sleep disable), or run `sudo pmset -a disablesleep 0` manually.
 - **Promise grading**: "lid closed = no sleep" is guaranteed by "Never sleep" (mechanism level); "Only when plugged in" behavior has been field-tested for days on a 16-inch MacBook Pro (M-series); behavior may differ on other models / macOS versions — if the machine still sleeps with the lid closed, please open an issue (attach recent `pmset -g log` output).
 
-> The current DMG is ad-hoc signed, which is why step 3's right-click is needed the first time; proper signing & notarization will remove that step.
+> The current DMG is ad-hoc signed, which is why step 3's right-click is needed the first time; proper signing & notarization will remove that step. For the security boundary and vulnerability reporting, see [SECURITY.md](SECURITY.md).
+
+## Automatic stop (since 0.3.11)
+
+> Version note: 0.3.11 has not been released yet; the current Release (0.3.10) does not include this section. Check the Releases page after 0.3.11 ships.
+
+0.3.11 adds three rules that **automatically stop the keep-alive** when the limit is hit (the virtual display disappears and the assertion exits), so you no longer have to watch it. Battery and thermal protection are on by default; the countdown is off by default.
+
+| Rule | Default | Trigger and range |
+|---|---|---|
+| Stop at low battery | On, 20% | **Only while on battery**; stops when the battery percentage is `<=` the threshold; threshold 5–95%, menu presets 10/15/20/25/30/40/50%, custom values via CLI; percentage is rounded down (20.6% counts as 20%); if the battery reading is unavailable, the rule does not fire (threshold protection is then inactive) |
+| Stop at high thermal pressure | On | System thermal state (`ProcessInfo.thermalState`, not a body-temperature reading) at `serious` or `critical`; not configurable |
+| Countdown | Off | 1–1440 minutes; starts when the keep-alive enters the running state; changing the duration while running restarts the count from the new value, switching back to off cancels it; `countdown 0` is the same as `off` |
+
+Evaluation order is fixed: **thermal → countdown → battery**, first hit wins. Once the keep-alive is running, the rules are evaluated immediately, then every 5 seconds, and immediately on power-source changes, thermal-state changes, and rule changes while running.
+
+**Preflight before starting**: `start` runs the same rules first (battery and thermal only; the countdown is not involved). If a limit is already crossed, starting is refused — no virtual display is created and no admin dialog appears (not even after skipping the two-round preview in battery mode); `status` shows `phase=stopped` and `last_auto_stop=battery|thermal`, `start-blocked` is written to the log, and the top of the menu shows "Not started last time: …". A rejected attempt also clears any pending two-round preview marker, so once conditions recover the next `start` announces again (exit code 5) instead of popping the dialog directly. Preflight rejection neither writes nor clears `resumeKeepAliveOnLaunch` (an existing true resume intent is kept and retried on the next launch once conditions allow). Plug in, let the Mac cool down, or turn the rule off, then start again. **Running `start` while already running/starting is a no-op** (no preflight, no change to `last_auto_stop`).
+
+**Menu and CLI**: left-click the menu bar icon → "Automatic Stop" submenu to toggle battery/thermal stopping, pick a battery threshold, and pick a countdown (off / 15 / 30 / 60 / 120 minutes); the top of the menu shows "Last automatic stop: …" for a real auto-stop or "Not started last time: …" for a preflight rejection, plus the remaining countdown while running. On the command line:
+
+```sh
+ClamAwake battery-stop on|off|<5-95>   # stop at low battery (default 20%, only on battery)
+ClamAwake thermal-stop on|off          # stop at high thermal pressure (default on)
+ClamAwake countdown off|0|<1-1440>     # countdown auto-stop (minutes; starts on start/resume)
+```
+
+None of these commands pops a dialog or uses the two-round authorization handshake; each returns the latest `status`. New fields: `battery_stop=20|off`, `thermal_stop=on|off`, `countdown=off|<minutes>`, `countdown_remaining=<seconds left>` (only while running with a countdown), and `last_auto_stop=` or `battery|thermal|countdown`. Events are written to `~/Library/Logs/ClamAwake/shell.log` as single lines `auto-stop reason=<reason> <key=value readings>` or `start-blocked reason=<reason> <readings>`, with ISO 8601 timestamps (e.g. `auto-stop reason=battery battery_percent=25 threshold=30`; no `detail` field; every preflight rejection writes a line). Desktop notifications are best-effort and may not appear on the lock screen, under Do Not Disturb, or without notification permission — rely on `status`, the menu, and the log.
+
+**Battery-mode boundary and promise grading (important)**:
+
+- **Automatic stop in plugged mode = complete stop**: the virtual display disappears, `caffeinate` exits, `protecting=no`; zero authorization, no residue.
+- **Automatic stop in battery mode = stop the keep-alive, not an automatic guard release**: the engine and assertion stop (`protecting=no`), but `sleep_guard` may remain `on` — no guard-release authorization dialog is popped when nobody is present. The Mac is still kept awake by the pmset guard; the menu shows "⚠ System-level sleep disable is still on" and a "Restore default system sleep" item. With the user present, clicking it and entering the admin password restores default sleep (or the next manual stop/quit releases the guard too).
+- **Therefore the low-battery threshold in battery mode is not over-discharge protection**: it only stops the virtual display and assertion; it does not guarantee the Mac goes to sleep or that the battery stops draining. A thermal stop likewise only sheds the virtual display load and does not guarantee cooling. Unattended guard release is left for follow-up work (`goal-18b9e3`).
+
+**Restart semantics**: rule settings (switches, thresholds, countdown duration) persist; the countdown deadline lives only in memory and uses a monotonic clock, so when the app restarts or `resumeKeepAliveOnLaunch` restores the keep-alive, the countdown **restarts from when running is entered**. Stopping or a failed start clears the countdown; changing battery/thermal rules does not reset it. `last_auto_stop` is also in-process only and is empty after restarting the app; check `shell.log` for events across restarts.
+
+**Verification status**: unit tests and integration tests with injected readings / a fake guard pass (15 cases / 98 checks); **overnight verification, real low-battery, real thermal-pressure and real pmset authorization-dialog scenarios have not been tested on hardware yet** — see [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 **That's everything you need.** The sections below are written for command-line users and readers curious about the internals — if the menu bar app covers you, feel free to stop here.
 
@@ -48,12 +86,15 @@ Beyond the menu bar app, the repo ships two CLI tools and the full build chain:
 The menu bar app itself can be driven from the command line: commands are sent to the running app and take exactly the same path as the menu and the right-click, so there is one no-sleep state, not two.
 
 ```sh
-/Applications/ClamAwake.app/Contents/MacOS/ClamAwake status      # phase / display_id / protecting / login / sleep_guard / mode / power
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake status      # phase / display_id / protecting / login / sleep_guard / mode / power / battery_stop / thermal_stop / countdown / countdown_remaining / last_auto_stop
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake start --wait # start and wait until the display is up (or failed)
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake stop
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake toggle      # same as right-click
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake login on|off
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake mode plugged|battery   # battery = Never sleep (each toggle needs one admin auth, guard comes and goes with the switch); plugged = Only when plugged in
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake battery-stop on|off|<5-95>   # stop at low battery (default 20%, only on battery)
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake thermal-stop on|off          # stop at high thermal pressure (default on, serious and above)
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake countdown off|0|<1-1440>     # countdown auto-stop (minutes; default off, starts when running)
 ```
 
 If the app is not running, every command except `quit` launches it first (`open -b com.clamawake.app`). Output is `key=value` lines, easy to consume from scripts.
@@ -220,7 +261,9 @@ hdiutil detach "/Volumes/ClamAwake"
 | The user says | You do |
 |---|---|
 | keep running with the lid closed | `ClamAwake start --wait`, then `status` until `protecting=yes` |
-| stop after this task | same; you own the cleanup (see "Cleanup"), it will not stop itself |
+| stop after this task | same; you own the cleanup (see "Cleanup"). Battery/thermal auto-stop is on by default; to stop at a set time, run `countdown` (15/30/60 or 1–1440 minutes; off by default) before `start` |
+| run for a limited time / stop on a timer | `ClamAwake countdown 15` (or 30/60/1–1440 minutes; changing it while running restarts the count), then `start --wait`; `countdown off` cancels |
+| battery/thermal auto-stop is too noisy or needs turning off | `battery-stop off` / `thermal-stop off`; turn back on with `on` or set a threshold via `battery-stop 25` |
 | done / save power | `ClamAwake stop` |
 | why did it sleep anyway | `vd-engine doctor` (`lid_sleep`), then `status` (`mode`, `power`) |
 | start at login | `ClamAwake login on` |
@@ -235,6 +278,8 @@ hdiutil detach "/Volumes/ClamAwake"
 Pick: user needs lid-closed on battery too → `battery` (hand the admin approval to the user); plugged-in workloads only → `plugged`.
 
 Battery-mode start pops the auth dialog: Allow = keep-alive takes effect (`status` shows `protecting=yes` and `sleep_guard=on`); Don't Allow = the keep-alive does not start (back to the off state) — run `start` again to retry.
+
+**Automatic stop (on by default, no dialog, not part of the handshake)**: in battery mode on battery power, battery `<=` threshold (default 20%, configurable 5–95) or thermal state at `serious` or above (`thermal-stop off` disables it) automatically stops the keep-alive; the countdown is off by default — `countdown 15|30|60|<minutes>` sets 1–1440 minutes (`countdown off` or `countdown 0` cancels). Read `battery_stop` / `thermal_stop` / `countdown` / `last_auto_stop` from `status`; after an automatic stop, `last_auto_stop=battery|thermal|countdown` and `protecting=no`, with events in `~/Library/Logs/ClamAwake/shell.log` (`auto-stop reason=… <readings>` lines). **Running `start` while already running/starting is a pure no-op** (no preflight, no clearing of `last_auto_stop`, no notification, no log). Preflight runs the same policy before starting: if a limit is already crossed, `start` is refused (`phase=stopped`, `last_auto_stop=battery|thermal`, `start-blocked reason=… <readings>` in the log) without creating a display, popping authorization, or issuing a two-round preview; a rejection clears any old two-round preview marker, so once conditions recover the next `start` must announce again from `exit 5`; preflight rejection neither writes nor clears `resumeKeepAliveOnLaunch` (an existing true value is kept and retried on the next launch once conditions allow). **`last_auto_stop` carries both reasons — auto-stop and preflight rejection**: the menu distinguishes "Last automatic stop: …" vs "Not started last time: …", and the log distinguishes `auto-stop` vs `start-blocked` lines. **Automatic stop in battery mode does not release the system sleep guard by itself**: with `sleep_guard=on` left over, the Mac still will not sleep and this is not a clean finish — ask the user, when present, to click "Restore default system sleep" in the menu bar and enter the password (or run `stop` once more for authorization); the low-battery threshold in battery mode is not over-discharge protection. Notifications are best-effort and are not evidence. `last_auto_stop` is in-process and empty after a restart; use the log across restarts.
 
 ### Authorization handshake (exit code 5)
 
@@ -330,11 +375,15 @@ kill -TERM "$ENGINE_PID"
 ### Cleanup (leave no residue)
 
 - Sessions you started, you stop: task done or user says "that's enough" → `stop`;
-- Done when `status` shows `protecting=no` **and** `sleep_guard=off`, and `vd-engine list` has no `kya=yes` display; on battery mode `stop` pops the auth dialog: password = clean stop, "Don't Allow" = nothing happened (keep-alive continues), stop again to retry;
+- Done when `status` shows `protecting=no` **and** `sleep_guard=off`, and `vd-engine list` has no `kya=yes` display; a manual `stop` while the keep-alive is running (battery mode) pops the auth dialog: password = clean stop, "Don't Allow" = nothing happened (keep-alive continues, `protecting=yes`), stop again to retry;
+- If an automatic stop happened during the task (`protecting=no` and `last_auto_stop=battery|thermal|countdown`): plugged mode is fully cleaned up; **in battery mode check `sleep_guard` again — if it is still `on`, this is not clean**; ask the user to click "Restore default system sleep" and enter the password (or run `stop` again for authorization) until `sleep_guard=off`; if already in the post-auto-stop residual state (`protecting=no` + `sleep_guard=on`), another `stop` only releases the guard — "Don't Allow" means the guard remains and the keep-alive stays stopped (do not report "keep-alive still running");
 - Quit the app with `ClamAwake quit` (takes the keep-alive down with it);
 - Never `kill` other vd-engine processes — they may belong to the menu-bar app or another tool.
 
 ### Error-handling conventions
+
+- A preflight-blocked `start` is not a failure: `phase=stopped`, `last_auto_stop=battery|thermal`, and `status` still exits 0; a rejection clears the two-round preview marker, so after conditions recover the next `start` returns `exit 5` first — plug in / cool down / disable the rule before retrying, and do not hammer `start`.
+- Out-of-range arguments (`battery-stop` outside 5–95, `countdown` outside 1–1440, etc.) are rejected by the CLI with exit code 2; exit code 5 is an authorization preview, not a failure.
 
 Every non-zero exit code comes with a reason on stderr, and most carry an executable recovery action (e.g. `remove`'s full destruction path; `status`'s "reading untrustworthy" notice for offline ids; `mirror` naming which id is offline). Run the recovery action as printed; branch programmatically only on exit codes and stdout's `check=` / `id=` / reading lines.
 
@@ -385,6 +434,27 @@ One more phenomenon that is easy to misread as a failure: **when two virtual dis
 - To start fresh: `kill -TERM <pid>` (the display dies with the process) → `create` again.
 - A `kya=yes` display with no vd-engine process → created by another virtual display tool (e.g. SimpleDisplay): quit that tool, or just use its display.
 - Multiple virtual displays can coexist and can mirror the same internal display simultaneously (verified live); ids are independent.
+
+### Auto-stop fired, but the Mac still seems to be draining battery?
+
+Most likely the leftover guard in battery mode: automatic stop only stops the engine/display/assertion (`status` shows `protecting=no`) and never pops a guard-release auth dialog unattended, so `sleep_guard` may still be `on`. Left-click the menu bar icon → "Restore default system sleep" and enter the admin password (or the next manual stop/quit releases it); `pmset -g` should then show `SleepDisabled` 0. Note that low-battery stopping in battery mode is not over-discharge protection.
+
+### Why didn't automatic stop fire?
+
+Check in order: whether `battery_stop` / `thermal_stop` / `countdown` in `status` were turned off; the battery rule only applies on battery power (not on AC); an unavailable battery reading never fires; the countdown is off by default, and after an app restart or keep-alive resume it restarts from entering the running state. A missing notification does not mean nothing stopped — rely on `status` and the `auto-stop` lines in `~/Library/Logs/ClamAwake/shell.log`.
+
+### I clicked start but it says it didn't start / `status` is stopped?
+
+It may have been blocked by preflight: the top of the menu shows "Not started last time: …"; read `last_auto_stop` in `status` and the `start-blocked` line in `shell.log`. In battery mode on battery, if the percentage is already `<=` the threshold or thermal state is already `serious`, no display is created and no authorization is requested (a rejection clears the two-round preview marker, so a later `start` announces again first). Plug in, cool down, or disable the rule and try again. If the keep-alive was already running, repeating `start` is a no-op and does not report "not started".
+
+## Docs
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — product split, modes and authorization, residue states, control channel, auto-stop policy, differences from LidKeep
+- [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) — static/build/test commands, CLI contract, auto-stop four cells, readings, what may not be claimed
+- [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) — build chain, version sync and gate, ad-hoc distribution, `install.sh`, release steps, known boundaries
+- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — dev environment, test-hook conventions, version bumps, historical pitfalls
+- [SECURITY.md](SECURITY.md) — permission model, auto-stop residue risk, vulnerability reporting
+- [HANDOFF.md](HANDOFF.md) — long-lived project context and per-version history
 
 ## Acknowledgments
 

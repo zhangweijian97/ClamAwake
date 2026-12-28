@@ -8,6 +8,8 @@
 
 > **给智能体（agent）**：被派来安装或驱动 ClamAwake 的，直接跳到 [For AI agents](#for-ai-agents)——那里是「安装 → 决策 → 验证 → 收尾」的完整执行路径，不需要读完这份手册。
 
+文档：[架构](docs/ARCHITECTURE.md) · [验收](docs/ACCEPTANCE.md) · [分发](docs/DISTRIBUTION.md) · [维护](docs/MAINTENANCE.md) · [安全与漏洞报告](SECURITY.md)
+
 ## 解决什么问题
 
 MacBook 合上盖子，macOS 默认直接进入睡眠——正在跑的 AI 任务、编译、下载全部中断。想让机器继续跑，让显示器睡眠也不行：屏幕一熄，截屏类的视觉采集拿到的就是纯黑画面。
@@ -31,7 +33,43 @@ ClamAwake 的做法：给系统接一块自建的虚拟屏，合盖后由虚拟�
 - 卸载：退出应用后，把 ClamAwake 从「应用程序」拖进废纸篓即可，无残留。若选了「任何情况都不睡」，卸载前先切到「只在充电时不睡」（撤销系统级禁睡），或手动执行 `sudo pmset -a disablesleep 0`。
 - **承诺分级**：「合盖必不睡」由「任何情况都不睡」保证（机制级）；「只在充电时不睡」的行为在 16 寸 MacBook Pro（M 系）上多日实测，不同机型 / 系统版本行为可能不同——遇到合盖仍入睡，请开 issue 反馈（附 `pmset -g log` 最近记录）。
 
-> 当前 DMG 为免签分发（ad-hoc 签名），所以首次打开需要第 3 步的右键操作；正式签名公证后会省去这一步。
+> 当前 DMG 为免签分发（ad-hoc 签名），所以首次打开需要第 3 步的右键操作；正式签名公证后会省去这一步。安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)。
+
+## 自动停止（0.3.11 起）
+
+> 版本注记：0.3.11 尚未发版，当前 Release（0.3.10）不含本节功能；发版后以 Releases 页为准。
+
+0.3.11 新增三条自动停止规则：到点或越线后**自动停掉保活**（虚拟屏消失、caffeinate 断言退出），不再需要你盯着。默认开启电量与过热保护，倒计时默认关。
+
+| 规则 | 默认 | 触发条件与范围 |
+|---|---|---|
+| 电量低时停止 | 开，20% | **仅用电池时**生效；电量百分比 `<=` 阈值即停；阈值 5–95%，菜单预设 10/15/20/25/30/40/50%，自定义走 CLI；百分比向下取整（20.6% 记作 20%）；读不到电量时不触发（此时阈值保护失效） |
+| 过热时停止 | 开 | 系统热压力（`ProcessInfo.thermalState`，不是机身温度读数）达到 `serious` 或 `critical` 即停；阈值不可调 |
+| 倒计时 | 关 | 1–1440 分钟；保活进入运行态时起算；运行中改时长会按新时长从头计时，改回「关闭」即取消；`countdown 0` 等同于 `off` |
+
+判定顺序固定为 **热压力 → 倒计时 → 电量**，先命中先返回。保活进入运行态后立即评估一次，此后每 5 秒轮询一次，并在电源变化、热状态变化与运行中修改规则时即时评估。
+
+**开启前预检**：`start` 之前会用同一套规则（只看电量与热压力，倒计时不算）检查当前读数；已越线时直接拒开——不建虚拟屏、不弹管理员授权窗（电池档也不会跳过两拍预告），`status` 显示 `phase=stopped` 且 `last_auto_stop=battery|thermal`，日志记 `start-blocked`，菜单顶部显示「上次未开启：…」。被拒时还会清掉此前可能存在的两拍预告标记——条件恢复后下一次 `start` 会重新先出预告（退出码 5），不会直接弹窗。预检拒开不写也不清 `resumeKeepAliveOnLaunch`（原本为 true 的启动恢复意图保留，下次启动条件满足时再试）。接上电源、降温，或关掉对应规则后再开启。**已在开启/启动中时再执行 `start` 是空操作**（不跑预检、不改 `last_auto_stop`）。
+
+**菜单与命令行**：左键菜单 →「自动停止」子菜单可开关电量/过热停止、选停止电量档位、选倒计时（关/15/30/60/120 分钟）；菜单顶部按原因显示「上次自动停止：…」（真自动停止）或「上次未开启：…」（预检拒开），运行中还会显示倒计时剩余。命令行：
+
+```sh
+ClamAwake battery-stop on|off|<5-95>   # 电量低时停止（默认 20%，仅用电池时）
+ClamAwake thermal-stop on|off          # 过热时停止（默认开）
+ClamAwake countdown off|0|<1-1440>     # 倒计时自动停止（分钟；开启/恢复运行时起算）
+```
+
+三条命令都不弹窗、不走两拍授权，执行后直接返回最新 `status`。新字段：`battery_stop=20|off`、`thermal_stop=on|off`、`countdown=off|<分钟>`、`countdown_remaining=<剩余秒数>`（仅运行中且有倒计时）、`last_auto_stop=` 或 `battery|thermal|countdown`。事件写入 `~/Library/Logs/ClamAwake/shell.log`（单行 `auto-stop reason=<原因> <key=value 读数>` 或 `start-blocked reason=<原因> <读数>`，带 ISO8601 时间戳，如 `auto-stop reason=battery battery_percent=25 threshold=30`；无 `detail` 字段，每次预检拒开都写一行）；桌面通知是 best-effort，锁屏/勿扰/通知权限受限时可能不显示，以 `status`、菜单与日志为准。
+
+**电池档的边界与承诺分级（重要）**：
+
+- **插电档自动停止 = 完整停止**：虚拟屏消失、`caffeinate` 退出、`protecting=no`，零授权、无残留。
+- **电池档自动停止 = 停保活，不自动撤系统级禁睡闸**：停掉引擎与断言（`protecting=no`），但 `sleep_guard` 可能仍为 `on`——无人在场时不会弹撤闸授权窗。此时机器仍被 pmset 闸保持唤醒，菜单会显示「⚠ 系统级禁睡仍开着（合盖不睡但屏幕会亮着）」与「恢复系统睡眠默认」出口：在场时点它并输入管理员密码即可恢复默认睡眠（或下次手动「关闭合盖不睡眠」/退出时一并撤闸）。
+- **因此，电池档的低电量阈值不构成防过放保护**：它只保证停掉虚拟屏与断言，不能保证机器恢复睡眠或电池不再下降；热压力停止同样只卸载虚拟屏负载、不保证降温。无人值守自动撤闸留给后续能力（`goal-18b9e3`）。
+
+**重启语义**：规则配置（开关、阈值、倒计时时长）持久保存；倒计时截止时间只存内存，使用单调时钟计时，app 重启或 `resumeKeepAliveOnLaunch` 恢复保活时**从进入运行态重新起算**；停止或启动失败会清掉倒计时，改电量/热规则不重置倒计时。`last_auto_stop` 同样是进程内值，重启应用后为空；跨重启查事件看 `shell.log`。
+
+**验证状态**：单测与注入读数/假闸的集成测试已通过（15 例 / 98 项）；**过夜级验证、真实低电、真实热压力与真实 pmset 授权窗场景尚未实机测试**，详见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
 
 **到这里，你的安装和使用就全部完成了。**后面的章节是写给命令行用户和想了解实现原理的读者的——使用菜单栏应用的你，不需要阅读它们。
 
@@ -48,12 +86,15 @@ ClamAwake 的做法：给系统接一块自建的虚拟屏，合盖后由虚拟�
 菜单栏应用本身也能被命令行驱动：命令发给正在运行的 app，走的是与菜单、右键完全相同的那条路径，开关状态与图标同步，不会出现两套机制。
 
 ```sh
-/Applications/ClamAwake.app/Contents/MacOS/ClamAwake status      # phase / display_id / protecting / login / sleep_guard / mode / power
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake status      # phase / display_id / protecting / login / sleep_guard / mode / power / battery_stop / thermal_stop / countdown / countdown_remaining / last_auto_stop
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake start --wait # 开合盖不睡眠，等到建屏完成或失败
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake stop
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake toggle      # 同右键
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake login on|off
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake mode plugged|battery   # battery=任何情况都不睡（开关时各需一次授权，闸随开关生灭）；plugged=只在充电时不睡
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake battery-stop on|off|<5-95>   # 电量低时自动停止（默认 20%，仅用电池时）
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake thermal-stop on|off          # 过热时自动停止（默认开，热压力 serious 及以上）
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake countdown off|0|<1-1440>     # 倒计时自动停止（分钟；默认关，运行时起算）
 ```
 
 app 没在运行时，除 `quit` 外的命令会先用 `open -b com.clamawake.app` 拉起它再执行；输出是 `key=value` 行，可直接给脚本消费。
@@ -220,7 +261,9 @@ hdiutil detach "/Volumes/ClamAwake"
 | 用户说的 | 你做的 |
 |---|---|
 | 合盖继续跑 / 别让电脑睡 | `ClamAwake start --wait`，再 `status` 确认 `protecting=yes` |
-| 跑完这个任务就关 | 同上；收尾由你负责（见「收尾」），别指望它自己停 |
+| 跑完这个任务就关 | 同上；收尾由你负责（见「收尾」）。默认已有电量/过热自动停止；想让它到点自己停，可在 `start` 前设 `countdown`（15/30/60 或 1–1440 分钟，默认不限时） |
+| 想限时跑 / 到点自动停 | `ClamAwake countdown 15`（或 30/60/1–1440 分钟；运行中改值从头计时）再 `start --wait`；`countdown off` 取消 |
+| 电池/过热自动停太吵或要关 | `battery-stop off` / `thermal-stop off`；重新打开用 `on` 或直接给阈值 `battery-stop 25` |
 | 不用了 / 想省电 | `ClamAwake stop` |
 | 为什么合盖还是睡了 | `vd-engine doctor` 看 `lid_sleep`，再读 `status` 的 `mode` 与 `power` |
 | 开机自启 | `ClamAwake login on` |
@@ -235,6 +278,8 @@ hdiutil detach "/Volumes/ClamAwake"
 选档规则：用户在电池上也要合盖不睡 → `battery`，把管理员授权那一步交回用户；只是插电跑任务 → `plugged`。
 
 电池档开启会弹授权窗：允许=保活生效（`status` 读 `protecting=yes` 且 `sleep_guard=on`）；不允许=保活不会开启（回到关闭态），想开再 `start` 一次。
+
+**自动停止（默认开，不弹窗、不进两拍）**：电池档用电池时电量 `<=` 阈值（默认 20%，可配 5–95）、或热压力到 `serious` 及以上（`thermal-stop off` 可关）会自动停掉保活；倒计时默认关，`countdown 15|30|60|<分钟>` 可设 1–1440 分钟（`countdown off` 或 `countdown 0` 取消）。读 `status` 的 `battery_stop` / `thermal_stop` / `countdown` / `last_auto_stop`，自动停止后 `last_auto_stop=battery|thermal|countdown`、`protecting=no`，事件在 `~/Library/Logs/ClamAwake/shell.log`（`auto-stop reason=… <读数>` 行）。**运行中/启动中再执行 `start` 是纯空操作**（不跑预检、不清 `last_auto_stop`、不发通知、不写日志）。开启前会用同一策略预检：已越线时 `start` 被拒开（`phase=stopped`、`last_auto_stop=battery|thermal`、日志 `start-blocked reason=… <读数>`），不建屏、不弹授权、也不出两拍预告；被拒会清掉旧的两拍预告标记，条件恢复后下一次 `start` 必须重新从 `exit 5` 预告开始；预检拒开不写也不清 `resumeKeepAliveOnLaunch`（若原为 true 则保留，下次启动条件满足时再尝试恢复）。**`last_auto_stop` 同时承载自动停止与预检拒开两种原因**——菜单分别显示「上次自动停止：…」/「上次未开启：…」，日志分别看 `auto-stop` / `start-blocked` 行。**电池档自动停止不自动撤系统级禁睡**：`sleep_guard=on` 残留时机器仍不睡，这不是干净收尾——请用户在场点菜单栏「恢复系统睡眠默认」并输密码（或再走一次 `stop` 授权）；低电量阈值在电池档不构成防过放保护。通知是 best-effort，不作判读依据。`last_auto_stop` 是进程内值，重启即空，跨重启看日志。
 
 ### 授权两拍（退出码 5）
 
@@ -328,11 +373,15 @@ kill -TERM "$ENGINE_PID"
 ### 收尾（不要留残留）
 
 - 你开的保活由你关：任务结束或用户说「可以了」→ `stop`；
-- 收尾判据：`status` 的 `protecting=no` **且** `sleep_guard=off`，且 `vd-engine list` 里没有 `kya=yes` 的屏；电池档 stop 会弹授权窗：输密码=关干净，点不允许=关闭没有发生（保活继续），想关再 stop 一次；
+- 收尾判据：`status` 的 `protecting=no` **且** `sleep_guard=off`，且 `vd-engine list` 里没有 `kya=yes` 的屏；保活在运行中手动 `stop`（电池档）会弹授权窗：输密码=关干净，点不允许=关闭没有发生、保活继续（`protecting=yes`），想关再 stop 一次；
+- 若任务期间发生自动停止（`protecting=no` 且 `last_auto_stop=battery|thermal|countdown`）：插电档已完整收尾；**电池档要再读 `sleep_guard`——仍为 `on` 时不算干净**，提醒用户点菜单「恢复系统睡眠默认」并输密码（或再 `stop` 一次走授权），直到 `sleep_guard=off`；若已是自动停止后的残留态（`protecting=no` + `sleep_guard=on`），再 `stop` 只是撤闸，点不允许=闸仍在、保活仍是停的（不要报成「保活还在跑」）；
 - 退出应用用 `ClamAwake quit`（会连同保活一起收掉）；
 - 不要 `kill` 别的 vd-engine 进程——那可能是菜单栏应用或另一个工具建的屏。
 
 ### 错误处理约定
+
+- `start` 被预检拦下不是故障：`phase=stopped`、`last_auto_stop=battery|thermal`，`status` 退出码仍为 0；被拒会清两拍预告标记，条件恢复后重新 `start` 会先返回 `exit 5` 预告；照「接电/降温/关规则后再开」处理，不要反复重试 `start`。
+- 参数越界（`battery-stop` 不在 5–95、`countdown` 不在 1–1440 等）CLI 以退出码 2 拒绝；退出码 5 是授权预告，不是失败。
 
 任何非 0 退出码，stderr 都带原因，多数场景带可执行恢复动作（例：`remove` 的完整销毁路径说明；`status` 对离线 id 的「读数不可信」提示；`mirror` 指明哪个 id 不在线）。恢复动作照跑即可；stdout 的 `check=` / `id=` / 读数行才是程序化分支的依据。
 
@@ -383,6 +432,27 @@ tail -f ~/Library/Logs/ClamAwake/vd-engine.log
 - 要重开一套：`kill -TERM <pid>`（屏随进程消失）→ 重新 `create`。
 - 有 `kya=yes` 屏但没有 vd-engine 进程 → 别的虚拟屏工具（如 SimpleDisplay）建的：退出那个工具，或直接用它的屏。
 - 多块虚拟屏可并存、也可同时镜像同一内屏（实测可行），屏 id 各自独立。
+
+### 开了自动停止，到点/低电/过热后机器还在耗电？
+
+多半是电池档的残留闸：自动停止只停引擎/虚拟屏/断言（`status` 里 `protecting=no`），不会在无人值守时弹撤闸授权窗，`sleep_guard` 可能仍为 `on`。左键点菜单栏图标 →「恢复系统睡眠默认」并输入管理员密码（或下次手动关闭/退出时撤闸），再读 `pmset -g` 的 `SleepDisabled` 应为 0。注意电池档低电量停止不构成防过放保护。
+
+### 为什么没有自动停止？
+
+依次核对：`status` 的 `battery_stop` / `thermal_stop` / `countdown` 是否被关掉；电池规则只在用电池时生效（接电不触发）；电量读不到时不会触发；倒计时默认关，且 app 重启或恢复保活后从进入运行态重新起算；通知不显示不等于没停，以 `status` 与 `~/Library/Logs/ClamAwake/shell.log` 的 `auto-stop` 行为准。
+
+### 点开启却提示未开启 / `status` 是 stopped？
+
+可能被开启前预检拦下：菜单顶部显示「上次未开启：…」，读 `status` 的 `last_auto_stop` 与 `shell.log` 的 `start-blocked` 行；电池档用电池且电量已 `<=` 阈值、或热压力已 `serious` 时不会建屏、也不弹授权（被拒会清掉两拍预告标记，条件恢复后重新 `start` 会先重新预告）。接电、降温或关闭对应规则后再开。如果你原本就在保活中，重复 `start` 是空操作，不会提示未开启。
+
+## 文档
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 产品分工、两档与授权、残留态、控制通道、自动停止策略、与 LidKeep 的差异
+- [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) — 静态/构建/测试命令、CLI 契约、自动停止四格、读数位、不能声称的项
+- [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) — 构建链、版本同步与版本闸、ad-hoc 分发、`install.sh`、发版步骤、已知边界
+- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — 开发环境、测试钩子约定、版本 bump、历史坑索引
+- [SECURITY.md](SECURITY.md) — 权限模型、自动停止残留风险、漏洞报告
+- [HANDOFF.md](HANDOFF.md) — 项目长期上下文与逐版历史
 
 ## 致谢
 

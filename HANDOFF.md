@@ -15,7 +15,10 @@
 - `shell/` — SwiftPM 菜单栏壳（保活开关、登录项、睡眠授权）
 - `scripts/build-app.sh` — 一条命令产 `dist/ClamAwake.app`（壳 + 引擎 + Info.plist + ad-hoc 签名）
 - `scripts/make-dmg.sh` — 产 `dist/ClamAwake.dmg`（内部先跑 build-app.sh）
-- `设计/` — 实施单等过程材料
+- `scripts/install.sh` — 单命令安装/换装（两拍授权、恢复保活、落定等待）
+- `shell/Tests/` — 单测（`ClamAwakeTests/StopRulesTests.swift`、`AutoStopMenuTests.swift`）与自动停止集成测试（`Integration/auto-stop-e2e.sh`，含 `probe.swift`）
+- `docs/` — 架构（ARCHITECTURE）、验收（ACCEPTANCE）、分发（DISTRIBUTION）、维护（MAINTENANCE）；`SECURITY.md` — 安全边界与漏洞报告；`skills/clamawake/SKILL.md` — 智能体技能形态
+- `设计/`、`调查/`、`评审记录/` — 实施单/设计单、调研与独立评审（历史过程材料）
 
 `dist/`、`构建/`、根目录的 `vd-engine`/`mirror-probe` 均已 gitignore，不入库。
 
@@ -31,6 +34,8 @@ scripts/make-dmg.sh       # → dist/ClamAwake.dmg
 两条命令都无输出（或构建脚本最后打印完成）= 成功。
 
 ## 发布（对外承诺）
+
+> 完整构建链、`install.sh` 行为、版本闸、发布状态与候选⑤边界见 [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md)；验收见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。本节保留动作序摘要。
 
 **版本号三处同步**：`src/vd-engine.swift` 的 `engineVersion`、`scripts/build-app.sh` 的 `APP_VERSION` 与 `CFBundleVersion`、`shell/Sources/ClamAwake/ClamAwakeApp.swift` 的菜单文字。
 
@@ -167,3 +172,27 @@ launchd 那一支没落地也无需落地——同一条用户价值（重启后
 ## 画布降档 0.3.9（2026-11-29，goal-40dafe）
 
 合盖后画布成整机唯一显示器，WindowServer 合成量∝像素数，HiDPI 的 3600×2338 让 WS 恒定满核（~1.06 核）过热（11-28 00:19 阶跃起 33+ 小时）。**定案=去 --hidpi**：物理像素 1800×1169（1/4），逻辑布局不变，画布无人眼看。commit c28fb21（六文件：spawn 参数/版本三处/README 中英）；本机已装 0.3.9 并重启引擎（进程参数无 --hidpi、独立态 CG 读回 1800×1169 hidpi=false）。同批：deploy plist 去 --hidpi、构建/vd-engine 重建同步（ swiftc -O src/vd-engine.swift -o 构建/vd-engine）。**验证即实验**：明早读 thermal 夜段读数——合盖态 WS 预期 106%→~25-30%；若仍 ~106%＝假设错，回滚 c28fb21 另归因。遗留两小缺陷另建卡跟踪（quit 后进程不退只能 kill -9、guard 日志「HiDPI」后缀硬编码）。调查依据：调查/画布渲染勘察与实验设计-20261129.md。
+
+## 0.3.10（2026-11-29，goal-18c348；已发版）
+
+承接 0.3.9 遗留的两小缺陷（quit 后进程不退只能 kill -9、guard 日志 HiDPI 后缀硬编码），commit `a48ed16`：
+
+- **quit/SIGTERM 完整退出链修复**：根因＝CLI `quit` 经 `DispatchQueue.main.async` 调 `NSApp.terminate`，AppKit 对 `.terminateLater` 会在主队列排水内部再套事件循环等回话，而排水不可重入——排在主队列的 reply 永远排不上水（自死锁），信号 handler 同在主队列被一起饿死（`kill -TERM` 表现为被忽略）。修复：quit 改 `RunLoop.main.perform(inModes: [.common])`；信号 handler 接完整退出路径（停引擎＋撤闸走 `prepareForTermination`＋`RunLoop.perform` 调 terminate＋全局队列 10s `exit(0)` 兜底＋SIGINT/SIGTERM 同到只走一次）；phase 沿关侧在退出收尾期间不再触发撤闸（`beginTermination` 标记），避免与 `prepareForTermination` 叠加成「取消后重试弹窗」，保住「用户取消也照退」。
+- **guard 日志 HiDPI 后缀**：按目标模式动态生成（由像素/点数倍数推导），902 模式正常行与 925 重设成功行两处同修；非 HiDPI 档不再误导读数。
+- **版本**：engineVersion / APP_VERSION+CFBundleVersion / 菜单文字三处同步 0.3.10。
+- **发版核对（2026-12-28 只读）**：tag `v0.3.10` 在 `a48ed16`；GitHub Release v0.3.10 已发布（2026-11-29T15:31:56Z），资产只有 `ClamAwake-0.3.10.zip`（无 `ClamAwake.dmg` / `install.sh`）；`/Applications/ClamAwake.app` 为 0.3.10。README/`install.sh` 期望的 `releases/latest/download/ClamAwake.dmg` 与 `install.sh` 资产当前在 latest 缺失，发 0.3.11 时须一并补齐（见 docs/DISTRIBUTION.md）。
+
+## 0.3.11（2026-12-28，goal-0d5d0f；代码/测试已本地提交 `4c09dfd`，文档已随本地提交落地（未 push）；未 push/未发版）
+
+吸收 LidKeep 优点：**自动停止（电量阈值 / 热压力 / 倒计时）＋开启前预检＋文档全套**。依据：`调查/LidKeep优点吸收-20261228.md`（§2.6 校验点）、`设计/2026-12-28-LidKeep优点吸收实施单.md`（已同步最终实现）。
+
+- **策略层（`shell/Sources/ClamAwake/StopRules.swift`，纯策略可单测）**：判定顺序热压力 → 倒计时 → 电量；电量默认开 20%、仅用电池、`percent <= 阈值` 触发、范围 5–95、向下取整、读不到不触发；热压力默认开、serious/critical 触发、未知枚举按 serious、不可调阈值；倒计时默认关、1–1440 分钟、单调时钟 `ProcessInfo.systemUptime`、运行中改时长从头计时、改电量/热规则不重置。只在 `running`（`protecting=yes`）评估：进入 running 立即一次＋5s 轮询＋电源/热状态通知＋运行中改规则即时评估。
+- **开启前预检**：保活已 `running`/`starting` 时 `start` 是纯空操作（不跑预检、不清 `lastAutoStop`、不发通知、不写日志）；否则 `startKeepAlive` 在 `engine.start()` 前用同一策略（`deadline=nil`，只看电量/热压力）评估，越线则拒开——不建屏、不弹授权、不弹两拍预告；写 `last_auto_stop` 与 `lastStopWasPreflight=true`、日志 `start-blocked reason=<reason> <读数>`、best-effort 通知，并 `ControlAuth.consume()` 清旧两拍标记（条件恢复后下一次 `start` 重新 `exit 5` 预告）；不写也不清 `resumeKeepAliveOnLaunch`（既有 true 保留，下次启动条件满足时再试）；`resumeKeepAliveOnLaunch` 恢复同过预检。
+- **自动停止收尾边界**：`performAutoStop` 置 `skipNextReleaseOnInactive` 后走 `finishStop`（停引擎＋清 resume 键），**不自动弹撤闸授权窗**；phase 沿跳过 `releaseGuardIfNeeded`。插电档完整停止、零授权、无残留；电池档 `sleep_guard=on` 保留为残留，由既有菜单「恢复系统睡眠默认」出口或下次手动 `stop`/`quit` 收（残留态 `protecting=no` + `sleep_guard=on` 再 `stop` 只撤闸，取消=闸仍在、保活仍停；运行中手动 stop 取消才是「关闭未发生、保活还在跑」）。低电量阈值在电池档不构成防过放保护；热压力停止只卸载虚拟屏负载。已知极端窗口：电池档补闸提示在途时触发自动停止、用户稍后允许 → 引擎已停、闸残留（按不自动撤闸边界记录）。
+- **表面**：`status` 末尾新增 `battery_stop` / `thermal_stop` / `countdown` / `countdown_remaining` / `last_auto_stop`；CLI 新增 `battery-stop on|off|<5-95>`、`thermal-stop on|off`、`countdown off|0|<1-1440>`（`0` 等价 `off`；不弹窗、不进两拍；三面已统一）；菜单新增「自动停止」子菜单（电量开关/预设档位、过热开关、倒计时预设）＋顶部「上次自动停止：…」（真自动停止）/「上次未开启：…」（预检拒开）/倒计时剩余；事件日志 `~/Library/Logs/ClamAwake/shell.log` 单行 `auto-stop reason=<reason> <key=value 读数>` / `start-blocked reason=<reason> <读数>`（无字面 `detail` 字段；每次拒开都写一行）；通知 best-effort（`osascript display notification`，不作判读依据）。`last_auto_stop` 仅进程内有效，重启即空，同时承载自动停止与预检拒开两种原因（区分看菜单文案与日志行，运行中 `start` 不改它）；倒计时截止只存内存，app 重启/恢复从进入 running 重新起算。退出收尾（quit/SIGTERM）不清 `resumeKeepAliveOnLaunch`（保留 true 供下次启动恢复），只有 `finishStop()`（手动关闭成立/自动停止/补闸被拒回滚）清 false。
+- **测试钩子**：`CLAMAWAKE_TEST_BATTERY_PERCENT`、`CLAMAWAKE_TEST_ON_BATTERY`（仅 1/0/true/false；空串/非法按未设）、`CLAMAWAKE_TEST_THERMAL`、`CLAMAWAKE_TEST_SLEEP_GUARD=on|off`（假闸：只改内存、不碰 pmset/不弹窗）、`CLAMAWAKE_TEST_PORT`（独立控制端口，默认生产 `com.clamawake.app.control`）、`CLAMAWAKE_TEST_LOG_DIR`（仅测试环境变量，见 docs/MAINTENANCE.md）。
+- **评审与修复（2026-12-28 20:10 独立评审，20:26–20:35 修复复核；评审记录 `评审记录/2026-12-28-LidKeep优点吸收评审.md`）**：无 Critical；3 Important（I-1 运行中 `start` 幂等、I-2 预检清两拍标记、I-3 假闸测试覆盖）与 10 Minor 已修/已改文档（详见设计单 §七）。
+- **验证（2026-12-28 20:26–20:35 复核）**：`swift test --package-path shell` **15 例全过**（StopRulesTests 12：策略边界/顺序/校验/取整/环境变量解析；AutoStopMenuTests 3：真实 `NSMenu` 结构/勾选态/action 改写配置）；`bash shell/Tests/Integration/auto-stop-e2e.sh` **98 项全过**（独立 bundle id + 独立控制端口 + 假闸；可与生产 app 并存、不发命令给它；覆盖倒计时改值重计/取消/到点、电池阈值运行中触发、热压力预检/运行中触发、预检拒开、规则关闭不误停、配置持久化、电池档假闸下自动停止不自动撤闸且手动 stop 撤闸、预检清两拍标记与条件恢复后重新 exit 5、resume 预检与倒计时重起算、运行中 start 幂等、引擎退出与日志读数；`SleepDisabled` 未变、生产 pid 不变）。**`--selftest` 本轮未跑**（生产 app 在保活、有虚拟屏，避免双虚拟屏干扰；待空闲后补测），**CUA 真点菜单未做**（独立测试实例授权请求超时，不重试；菜单改由 NSMenu 单测核对），**过夜级验证、电池档真实低电、真实热压力场景、真实 pmset 授权窗、跨系统睡眠的倒计时语义均未实机验证**，见 docs/ACCEPTANCE.md §4/§7。
+- **文档**：新建 `docs/ARCHITECTURE.md`、`docs/ACCEPTANCE.md`、`docs/DISTRIBUTION.md`、`docs/MAINTENANCE.md`、`SECURITY.md`；README×2、`skills/clamawake/SKILL.md`、`AgentReadme.swift` 三面同向同步自动停止命令/字段/预检/电池档残留/收尾判据；`设计/2026-11-22-agent面0.3.8实施单.md` 顶部加历史注记（`guide`/`AgentGuide` 已被 `readme`/`AgentReadme` 取代）。
+- **候选⑤不吸收**：公证签名分发＋后台自动更新需付费 Apple Developer 账号/证书/公证凭据、Sparkle 与签名 update feed；项目与本机当前无账号证据，属用户发布身份决策，另立卡待拍板。崩溃/断电残留自愈仍归 `goal-18b9e3`；未引入 root 守护进程、未改 pmset 授权模型。
+- **当前状态（2026-12-28）**：0.3.11 四值已 bump（`engineVersion` / `APP_VERSION` / `CFBundleVersion=11` / 菜单文字），**代码/测试/设计单/调查/评审记录已本地提交 `4c09dfd`；文档已随本地提交落地（未 push）**；`dist/ClamAwake.app` 已用最终 `AgentReadme` 重建为 0.3.11（20:57；`vd-engine version`=0.3.11、Plist 0.3.11/11、`ClamAwake readme | grep -c 自动停止`=5、`__usage_probe__` exit 2）；**未 push、未 tag、未发 Release、未换装 `/Applications`（仍 0.3.10）**；`dist/ClamAwake.dmg` 仍是 11-23 旧产物（未重建）。发版动作见 docs/DISTRIBUTION.md §5。
