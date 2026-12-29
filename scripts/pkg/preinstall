@@ -1,0 +1,37 @@
+#!/bin/bash
+# ClamAwake pkg preinstall（root；pkgbuild 执行）
+#
+# 唯一职责：铺装 payload 之前按可执行路径锚定停止旧 ClamAwake（quit 兜底 SIGTERM/KILL），
+# 避免 pkg 覆盖正在运行的二进制。幂等可重入：无旧 App / 无进程时直接成功。
+# 不动 /Library、不改 pmset——撤闸与掌闸服务事务全部留给 postinstall 的 gate-service.sh replace。
+set -u
+
+APP="/Applications/ClamAwake.app"
+BIN="$APP/Contents/MacOS/ClamAwake"
+APP_PAT='^/Applications/ClamAwake[.]app/Contents/MacOS/ClamAwake'
+
+# 无旧 App：全新安装，无事可做
+[ -x "$BIN" ] || exit 0
+pgrep -f "$APP_PAT" >/dev/null 2>&1 || exit 0
+
+CONSOLE_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || echo 0)"
+# 优雅退出（走用户 session 的 osascript）；失败不影响后续 TERM/KILL 兜底
+/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript -e 'quit app "ClamAwake"' >/dev/null 2>&1 || true
+i=0
+while /usr/bin/pgrep -f "$APP_PAT" >/dev/null 2>&1 && [ "$i" -lt 40 ]; do /bin/sleep 0.25; i=$((i+1)); done
+if /usr/bin/pgrep -f "$APP_PAT" >/dev/null 2>&1; then
+  /usr/bin/pkill -TERM -f "$APP_PAT" >/dev/null 2>&1 || true
+  i=0
+  while /usr/bin/pgrep -f "$APP_PAT" >/dev/null 2>&1 && [ "$i" -lt 12 ]; do /bin/sleep 0.25; i=$((i+1)); done
+fi
+if /usr/bin/pgrep -f "$APP_PAT" >/dev/null 2>&1; then
+  /usr/bin/pkill -KILL -f "$APP_PAT" >/dev/null 2>&1 || true
+  i=0
+  while /usr/bin/pgrep -f "$APP_PAT" >/dev/null 2>&1 && [ "$i" -lt 8 ]; do /bin/sleep 0.25; i=$((i+1)); done
+fi
+# 停不掉才报错（此时 pkg 尚未覆盖任何文件，中止 = 系统保持旧装不动）
+if /usr/bin/pgrep -f "$APP_PAT" >/dev/null 2>&1; then
+  echo "preinstall 失败：无法停止运行中的 ClamAwake（旧 App 未被改动，安装中止）" >&2
+  exit 1
+fi
+exit 0

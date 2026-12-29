@@ -7,6 +7,7 @@
 ```sh
 scripts/build-app.sh    # 版本/协议闸 → SwiftPM release（壳 + daemon）→ 编译引擎 → 组装 .app（含 Gate payload）→ ad-hoc + Hardened Runtime 签名 → 自检并打印 CDHash
 scripts/make-dmg.sh     # 先跑 build-app.sh → 组装 App + /Applications 符号链接 → UDZO DMG → 挂载核对 Gate payload/签名 → hdiutil verify
+scripts/make-pkg.sh     # 先备好 dist/ClamAwake.app（跑过 build-app.sh）→ staging 组装 → pkgbuild + productbuild → dist/ClamAwake-<ver>.pkg（双击安装，见 §10）
 ```
 
 - `build-app.sh` 六步：① 版本/协议闸（见 §2）；② `swift build --package-path shell -c release` 产出 `ClamAwake` 壳与 `ClamAwakeGate` 守护进程（`ClamAwakeGateTestHost` 不拷入 App）；③ `swiftc -O src/vd-engine.swift` 编引擎入 `Contents/Resources/vd-engine`；④ 组装 `Contents/MacOS/ClamAwake`、`Contents/Resources/Gate/com.clamawake.gate`、`Contents/Resources/Gate/gate-service.sh`（755）、图标、`Info.plist`；⑤ 签内层先、外层后（全部 `--options runtime`）：`vd-engine` → daemon（`--identifier com.clamawake.gate`）→ App（identifier 由 Info.plist 的 `com.clamawake.app` 决定）；⑥ 自检 `codesign --verify --deep --strict --all-architectures`、runtime 标志、Identifier、版本、payload 可执行、`vd-engine version`；打印 `APP_CDHASH` / `DAEMON_CDHASH`（**不在构建期钉 pin**——pin 由安装时按磁盘实际装好的 App/daemon 计算写入）。
@@ -111,3 +112,13 @@ scripts/make-dmg.sh     # 先跑 build-app.sh → 组装 App + /Applications 符
 - **候选⑤「公证签名分发＋后台自动更新」本期不吸收**：依赖付费 Apple Developer 账号、Developer ID Application/Installer 证书、notarytool 凭据、Sparkle 依赖与签名更新 feed，属账号/身份与发布决策而非纯工程实现；且半成品更新器（无稳定签名身份）比没有更差。
 - **后续路线**：待用户决定是否投入 Apple Developer Program 后另立卡——①签名与公证分发（Developer ID、Hardened Runtime、notarytool + stapler、签名 DMG/PKG、去掉首次右键、Gatekeeper 实测；可改 SMAppService 或签名 pkg）；②自动更新（锁定 Sparkle 版本/校验和、Ed25519 密钥、独立签名 feed、频道校验、退出安装与回退）。
 - 回退模式（未装服务）保留 0.3.11 的边界：自动停止不自动撤闸、无崩溃自愈；服务模式才有自动撤闸与崩溃/被杀/断电对账（见 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+
+## 10. PKG 双击安装包（make-pkg.sh，0.4.1）
+
+Lulu 式安装体验：双击 `dist/ClamAwake-<ver>.pkg` → Installer.app 走完安装，授权框出现在 Installer 流程内（**支持 Touch ID/Apple Watch，不再输管理员密码**）——区别于 install.sh 的 osascript 密码框。
+
+- **构建**：先跑 `scripts/build-app.sh` 备好 `dist/ClamAwake.app`，再 `scripts/make-pkg.sh`：前置校验（codesign 验签 + 版本闸：Info.plist `CFBundleShortVersionString`/`CFBundleVersion` 与包内 `gate-service.sh` 的 `APP_VERSION`/`BUNDLE_VERSION` 一致）→ staging 组装 payload（Applications/ClamAwake.app）与脚本（scripts/pkg/{preinstall,postinstall}）→ `pkgbuild` 组件包 → `productbuild`（distribution 模式，customize=never）→ 自检（`pkgutil --expand/--expand-full` 核对 Distribution/PackageInfo/Scripts/payload）。版本号从 dist App 读取，不在脚本硬编码。
+- **preinstall（root）**：铺装 payload 前按可执行路径锚定（`^/Applications/ClamAwake[.]app/...`）优雅停旧 App（quit → TERM → KILL 兜底），停不掉即中止（此时系统未改动）。不动 /Library、不改 pmset。
+- **postinstall（root）**：① 版本闸（同 build/install 口径，不等即失败）；② 直接以 root 执行 `gate-service.sh replace --staged-app /Applications/ClamAwake.app --target /Applications/ClamAwake.app`——与 install.sh osascript 里跑的是**同一条 root 事务**（root 暂存区验签/换位、撤闸、重装掌闸服务、重钉 pin、自读旧 state 算 `resume_desired`），pkg 脚本已是 root，**不再走 osascript 弹框**；③ 只采信 root 输出 `resume_desired` 写/删用户域 `resumeKeepAliveOnLaunch`（以 console 用户身份 `sudo -u + launchctl asuser` 执行 defaults/open/status，不写进 root 偏好域）；④ `open -b com.clamawake.app` 拉起 + ≤12s 落定轮询（resume_desired=1 要求 protecting/sleep_guard/gate_lease/gate_desired 终态）。
+- **安全保护点**：版本闸不过 → pkg 中止（App 已铺装但服务未重装，App 探测 `gate_service=unavailable` 自动回退管理员密码路径，无半坏特权状态）；replace 失败 → pkg 中止，replace 内部保证撤闸/服务安全回退；轮询超时**不让安装失败**（resume 键已落盘，下次打开 App 自动恢复，警告写进安装器日志）；pkg 铺装 App 由 Installer 原子处理，postinstall 只在其后接力。
+- **本地验证边界**：已验——结构（expand/PackageInfo/Scripts/payload）、脚本语法（bash -n）、版本闸正反两路 dry-run（篡改 BUNDLE_VERSION 即拦）、pkgbuild/productbuild 退出码 0；**只有真实双击安装才能验**——Installer.app 授权框形态（Touch ID）、preinstall 停旧 App 真实行为、replace 在 root 安装环境下的完整事务、resume 自动恢复落定。

@@ -1,0 +1,112 @@
+#!/bin/bash
+# ClamAwake pkg postinstall（root；pkgbuild 执行）
+#
+# 与 install.sh 的分工：install.sh 的 root 事务由 osascript 弹管理员授权框启动（用户态两拍）；
+# pkg postinstall 本身已是 root，绝不能再走 osascript 弹框——直接执行同一条特权序列：
+#   版本闸 → gate-service.sh replace（停旧引擎/换 /Applications App/重装掌闸服务/恢复保活决策）
+#   → 按 root 输出 resume_desired 写/删用户域 resumeKeepAliveOnLaunch → 拉起 App → 落定轮询。
+# 安全保护点：
+#   - 版本闸不通过 → 直接失败（此时 App 已被 pkg 铺装，但掌闸服务未重装、pin 未换 → App 探测
+#     gate_service=unavailable 自动回退管理员密码路径，不产生半坏特权状态）。
+#   - replace 失败 → postinstall 失败，pkg 中止；replace 内部事务保证撤闸/服务回退安全
+#     （失败保持 SleepDisabled=0、旧服务可探测为 unavailable → 回退密码路径）。
+#   - 所有用户域动作（defaults/open/status）以 console 用户身份执行，不写进 root 的偏好域。
+#   - 落定轮询超时不让安装失败：resume_desired=1 时 resumeKeepAliveOnLaunch=true 已落盘，
+#     用户下次打开 App 会自动重试恢复（自愈路径），pkg 仍报成功并留警告于安装器日志。
+set -u
+
+APP="/Applications/ClamAwake.app"
+BIN="$APP/Contents/MacOS/ClamAwake"
+GATE_SH="$APP/Contents/Resources/Gate/gate-service.sh"
+PLIST="$APP/Contents/Info.plist"
+DOMAIN="com.clamawake.app"
+PB=/usr/libexec/PlistBuddy
+
+die() { echo "postinstall 失败：$*" >&2; exit 1; }
+
+[ -x "$BIN" ] || die "缺少 $BIN"
+[ -x "$GATE_SH" ] || die "缺少可执行的 $GATE_SH"
+
+# ---------- 1. 版本闸（install.sh 的 BUNDLE_VERSION 校验在 pkg 内等价生效） ----------
+APP_SHORT="$("$PB" -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null)" || die "读不到 CFBundleShortVersionString"
+APP_BUNDLE="$("$PB" -c 'Print :CFBundleVersion' "$PLIST" 2>/dev/null)" || die "读不到 CFBundleVersion"
+GATE_APP_VERSION="$(sed -n 's/^APP_VERSION="\(.*\)"$/\1/p' "$GATE_SH")"
+GATE_BUNDLE_VERSION="$(sed -n 's/^BUNDLE_VERSION="\(.*\)"$/\1/p' "$GATE_SH")"
+[ -n "$GATE_APP_VERSION" ] || die "gate-service.sh 读不到 APP_VERSION"
+[ -n "$GATE_BUNDLE_VERSION" ] || die "gate-service.sh 读不到 BUNDLE_VERSION"
+if [ "$APP_SHORT" != "$GATE_APP_VERSION" ] || [ "$APP_BUNDLE" != "$GATE_BUNDLE_VERSION" ]; then
+  die "版本闸不通过：Info.plist($APP_SHORT/$APP_BUNDLE) != gate-service.sh($GATE_APP_VERSION/$GATE_BUNDLE_VERSION)"
+fi
+
+CONSOLE_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || echo 0)"
+CONSOLE_USER="$(/usr/bin/stat -f %su /dev/console 2>/dev/null || echo root)"
+
+as_user() {
+  # as_user <command…>：以 console 用户身份执行（pkg 脚本是 root；偏好域/打开 App 都须用户身份）。
+  # sudo -u 切用户 + launchctl asuser 切 bootstrap session（open/CFMessagePort 都需要）。
+  if [ "$CONSOLE_USER" = "root" ]; then
+    "$@"
+  else
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" "$@"
+  fi
+}
+
+# ---------- 2. root 事务：replace（staged==target：脚本先把 App 拷入 root 属主暂存区再换位，安全） ----------
+ROOT_OUT="$(mktemp /tmp/clamawake-postinstall.XXXXXX)"
+GATE_RC=0
+"$GATE_SH" replace --staged-app "$APP" --target "$APP" >"$ROOT_OUT" 2>&1 || GATE_RC=$?
+cat "$ROOT_OUT" >&2
+ROOT_TXT="$(cat "$ROOT_OUT" 2>/dev/null || true)"
+rm -f "$ROOT_OUT"
+
+case "$ROOT_TXT" in
+  *"gate_install=ok "*) ;;
+  *) die "gate-service.sh replace 未返回成功回执（rc=$GATE_RC）：$ROOT_TXT" ;;
+esac
+
+# ---------- 3. 恢复决策：只采信 root 输出的 resume_desired ----------
+RESUME_DESIRED=0
+case "$ROOT_TXT" in
+  *"resume_desired=1"*) RESUME_DESIRED=1 ;;
+  *"resume_desired=0"*) RESUME_DESIRED=0 ;;
+  *) die "root 事务未返回 resume_desired 字段：$ROOT_TXT" ;;
+esac
+
+if [ "$RESUME_DESIRED" = "1" ]; then
+  as_user /usr/bin/defaults write "$DOMAIN" resumeKeepAliveOnLaunch -bool true || die "写 resumeKeepAliveOnLaunch 失败"
+else
+  as_user /usr/bin/defaults delete "$DOMAIN" resumeKeepAliveOnLaunch 2>/dev/null || true
+fi
+
+# ---------- 4. 拉起 App（用户 session） ----------
+/bin/launchctl asuser "$CONSOLE_UID" as_user /usr/bin/open -b "$DOMAIN" >/dev/null 2>&1 || true
+
+# ---------- 5. 落定轮询（至多 12s；超时告警不自败——resume 键已落盘，打开 App 自愈） ----------
+status_matches() {
+  case "$1" in *phase=starting*) return 1 ;; esac
+  case "$1" in *gate_service=ready*) ;; *) return 1 ;; esac
+  if [ "$RESUME_DESIRED" = "1" ]; then
+    case "$1" in *gate_pending=*confirm*|*gate_pending=*apply*) return 1 ;; esac
+    case "$1" in *protecting=yes*) ;; *) return 1 ;; esac
+    case "$1" in *sleep_guard=on*) ;; *) return 1 ;; esac
+    case "$1" in *gate_lease=held*) ;; *) return 1 ;; esac
+    case "$1" in *gate_desired=yes*) ;; *) return 1 ;; esac
+  fi
+  return 0
+}
+STATUS=""
+i=0
+while [ "$i" -lt 24 ]; do
+  STATUS="$(as_user "$BIN" status 2>/dev/null || true)"
+  if status_matches "$STATUS"; then break; fi
+  /bin/sleep 0.5
+  i=$((i+1))
+done
+if status_matches "$STATUS"; then
+  echo "ClamAwake $APP_SHORT($APP_BUNDLE) 安装完成；resume_desired=$RESUME_DESIRED"
+  echo "$STATUS"
+else
+  echo "警告：保活恢复轮询超时（resume_desired=$RESUME_DESIRED）；resume 键已写入，下次打开 ClamAwake 会自动恢复；status 如下" >&2
+  echo "$STATUS" >&2
+fi
+exit 0
