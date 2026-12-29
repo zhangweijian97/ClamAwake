@@ -538,8 +538,11 @@ final class StatusBarController: NSObject {
         case .deferServiceUnavailable:
             if remainingServiceDefers > 0 {
                 gate.logEvent("resume-deferred reason=service-unavailable left=\(remainingServiceDefers)")
+                // 评审 I-1：服务就绪等待消耗独立的 defer 预算，不动 remainingRetries——
+                // 否则入口 2 次重试预算在 3 次 defer 后耗尽，1.5s×12 的等待窗口名存实亡。
                 scheduleResumeRetry(remainingRetries: remainingRetries,
-                                    remainingServiceDefers: remainingServiceDefers - 1, interval: 1.5)
+                                    remainingServiceDefers: remainingServiceDefers - 1, interval: 1.5,
+                                    consumesRetryBudget: false)
             } else {
                 // 预算耗尽：fail-closed——保留本地键与 desired，不启动、不弹密码窗；下次启动再试
                 gate.logEvent("resume-failed reason=service-unavailable")
@@ -560,7 +563,8 @@ final class StatusBarController: NSObject {
         }
     }
 
-    private func scheduleResumeRetry(remainingRetries: Int, remainingServiceDefers: Int = 0, interval: TimeInterval = 2.5) {
+    /// consumesRetryBudget: false = 服务就绪等待（defer 预算自持，评审 I-1），触发时不消耗引擎重试预算。
+    private func scheduleResumeRetry(remainingRetries: Int, remainingServiceDefers: Int = 0, interval: TimeInterval = 2.5, consumesRetryBudget: Bool = true) {
         guard remainingRetries > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
             guard let self else { return }
@@ -569,7 +573,8 @@ final class StatusBarController: NSObject {
             // 用户此间显式关闭会清本地 resume 键，attemptResumeStart 顶部 guard 自然终止循环。
             if case .running = self.engine.phase { return }
             // 评审 C-2：重试前重新 evaluateResume（重读 desired 与 mode），不直接 startKeepAlive(.resume)
-            self.attemptResumeStart(remainingRetries: remainingRetries - 1, remainingServiceDefers: remainingServiceDefers)
+            self.attemptResumeStart(remainingRetries: remainingRetries - (consumesRetryBudget ? 1 : 0),
+                                    remainingServiceDefers: remainingServiceDefers)
         }
     }
 

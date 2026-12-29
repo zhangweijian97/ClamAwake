@@ -910,6 +910,30 @@ final class GateStateTests: XCTestCase {
         XCTAssertFalse(w2.host.keepAliveOn)
     }
 
+    /// 评审 I-2（0.4.1 复审）：走真实调度环（scheduleResumeRetry）验证 defer 消耗独立预算——
+    /// 入口 retry 预算 1、defer 预算 2：3 次评估全发生在 defer 侧（2 次 deferred + 1 次 fail-closed），
+    /// retry 预算不被 defer 消耗（修复前 3 次 defer 会让 retry 预算提前耗尽、调度环中断）。
+    func testResumeUnavailableDeferLoopConsumesDeferBudgetNotRetryBudget() {
+        let oldKey = UserDefaults.standard.object(forKey: "resumeKeepAliveOnLaunch")
+        UserDefaults.standard.set(true, forKey: "resumeKeepAliveOnLaunch")
+        defer {
+            if let oldKey { UserDefaults.standard.set(oldKey, forKey: "resumeKeepAliveOnLaunch") }
+            else { UserDefaults.standard.removeObject(forKey: "resumeKeepAliveOnLaunch") }
+        }
+        let w = makeWorld(serviceState: .ready)
+        w.host.keepAliveMode = .battery
+        w.client.probeResult = .unavailable
+        let bar = StatusBarController(gate: w.controller)
+        bar.attemptResumeStart(remainingRetries: 1, remainingServiceDefers: 2)
+        // 真实调度环：两次 1.5s defer 重试 + 预算耗尽 fail-closed；总等待上限给足（≤6s）
+        waitUntil(timeout: 6.0) { w.logsMatching("resume-failed reason=service-unavailable").count == 1 }
+        XCTAssertEqual(w.logsMatching("resume-deferred reason=service-unavailable").count, 2, "defer 恰好消耗 2 次 defer 预算")
+        XCTAssertTrue(w.client.holdCalls.isEmpty)
+        XCTAssertTrue(w.fallback.setCalls.isEmpty, "全程不退回密码窗")
+        XCTAssertFalse(w.host.keepAliveOn)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch"), "defer/fail-closed 保留本地键")
+    }
+
     // MARK: - 评审 I-1：重连中 CLI 确认取消 → 重连继续 / 保护恢复
 
     private func startReconnectWorld() -> GateTestWorld {

@@ -19,6 +19,9 @@ public struct ClamAwakeDisplayIdentity: Equatable {
 /// serial 从 productID 派生（非 0、同尺寸恒定）：身份仍随 productID（编码了尺寸）按尺寸区分。
 public func clamAwakeDisplayIdentity(logicalWidth: Int, logicalHeight: Int) -> ClamAwakeDisplayIdentity {
     let productID = (UInt32(2) << 24) | (UInt32(logicalWidth & 0xFFF) << 12) | UInt32(logicalHeight & 0xFFF)
+    // 评审 M-2（仅记录不修）：serial=productID 低 16 位，宽/高被 12 位掩码截断的尺寸对
+    // （如 4096/8192 档）可能碰撞——0.4.0 起 productID 编码即如此，当前支持的尺寸档用不到；
+    // 未来引入 >4095 尺寸时须先重排 productID 编码。
     let serialNumber = max(productID & 0xFFFF, 1)
     return ClamAwakeDisplayIdentity(vendorID: clamAwakeVendorID, productID: productID, serialNumber: serialNumber)
 }

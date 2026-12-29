@@ -38,7 +38,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
 APP_VERSION="0.4.1"
-BUNDLE_VERSION="12"
+BUNDLE_VERSION="13"
 PROTOCOL_VERSION=1
 APP_IDENTIFIER="com.clamawake.app"
 DAEMON_IDENTIFIER="com.clamawake.gate"
