@@ -12,9 +12,9 @@
 import Foundation
 
 enum ControlChannel {
-    /// 默认端口名；测试实例可用 CLAMAWAKE_TEST_PORT 覆盖（仅测试环境变量，生产不设）
+    /// 默认端口名；测试实例端口覆盖统一经 TestEnvironment 双门禁（生产 bundle id 下忽略）。
     static var portName: String {
-        if let override = ProcessInfo.processInfo.environment["CLAMAWAKE_TEST_PORT"], !override.isEmpty {
+        if let override = TestEnvironment.portOverride {
             return override
         }
         return "com.clamawake.app.control"
@@ -31,14 +31,15 @@ enum ControlAuth {
     static let window: TimeInterval = 300
     static let needsUserAuthPrefix = "needs_user_auth=yes"
 
-    /// 第二拍判定：5 分钟内有预告记录，且记录的命令与本次相同
-    /// （无 action 记录 = 通配——install.sh 只写时间戳的形态）
+    /// 第二拍判定：5 分钟内有预告记录，且记录的命令与本次**精确相同**。
+    /// 评审 M-2：取消旧的「无 action 记录=通配」形态——缺少 action 视为未预告，防止只手写时间戳跳过转达。
+    /// （install.sh 与 App 两侧 announce 都写 action；消费时两键一起清。）
     static func announced(for request: String) -> Bool {
         let at = UserDefaults.standard.double(forKey: announcedAtKey)
         guard at > 0 else { return false }
         let age = Date().timeIntervalSince1970 - at
         guard age >= 0, age <= window else { return false }
-        if let action = UserDefaults.standard.string(forKey: announcedActionKey), action != request {
+        guard let action = UserDefaults.standard.string(forKey: announcedActionKey), action == request else {
             return false
         }
         return true
@@ -125,13 +126,15 @@ enum ControlCLI {
       stop                  停止合盖不睡眠
       toggle                切换合盖不睡眠（同鼠标右键）
       login on|off          开机自启
-      mode plugged|battery  合盖不睡眠范围（plugged=只在充电时不睡；battery=任何情况都不睡（开关时各需一次管理员授权，闸已在时免弹））
+      mode plugged|battery  合盖不睡眠范围（plugged=只在充电时不睡；battery=任何情况都不睡；改闸时两拍：服务模式弹确认窗点允许，回退模式输管理员密码）
       battery-stop on|off|<5-95>  电量低时自动停止（默认 20%，仅用电池时生效）
       thermal-stop on|off         过热时自动停止（默认开，热压力 serious 及以上）
       countdown off|0|<1-1440>   倒计时自动停止（分钟；开启保活时起算；运行中改值重新计时）
-      quit                  退出 app
+      quit                  退出 app（服务模式下需撤闸时两拍 + 确认窗；取消/超时不退出）
       readme                输出智能体说明书（agent 材料与边界；纯本地输出）
-    说明：命令发给正在运行的 ClamAwake.app；未运行时自动先拉起（除 quit 外，readme 纯本地输出）。battery 档开关首跑返回退出码 5（授权预告），转达用户后重跑生效。
+    说明：命令发给正在运行的 ClamAwake.app；未运行时自动先拉起（除 quit 外，readme 纯本地输出）。
+    两拍：会改闸的 start/stop/toggle/mode battery|plugged/quit 首跑返回退出码 5（needs_user_auth=yes + prompt_text，不执行不弹窗），5 分钟内转达用户后重跑同一条命令才执行。
+    第二拍立即返回状态快照（exit 0）；终态看 status 的 gate_pending/gate_last_result/protecting/sleep_guard/gate_lease。服务模式确认窗点「允许」免密码；回退模式为系统管理员密码窗。
     """
 
     static func run(_ args: [String]) -> Int32? {

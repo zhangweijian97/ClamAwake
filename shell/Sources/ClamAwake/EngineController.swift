@@ -58,14 +58,14 @@ final class EngineController: ObservableObject {
         return false
     }
 
-    /// 引擎二进制解析：.app 内 Resources 优先（产品形态）；
-    /// 裸二进制跑 --selftest 时经 CLAMAWAKE_ENGINE_PATH 环境变量指到产物里的引擎。
+    /// 引擎二进制解析：测试钩子 CLAMAWAKE_TEST_ENGINE_PATH 优先（仅双门禁生效；集成测试用假引擎 stub）；
+    /// 其次 .app 内 Resources（产品形态）；裸二进制跑 --selftest 时经该环境变量指到产物里的引擎。
     static func engineURL() -> URL {
+        if let env = TestEnvironment.enginePath {
+            return URL(fileURLWithPath: env)
+        }
         if let bundled = Bundle.main.url(forResource: "vd-engine", withExtension: nil) {
             return bundled
-        }
-        if let env = ProcessInfo.processInfo.environment["CLAMAWAKE_ENGINE_PATH"], !env.isEmpty {
-            return URL(fileURLWithPath: env)
         }
         return URL(fileURLWithPath: "/usr/bin/false")
     }
@@ -79,6 +79,12 @@ final class EngineController: ObservableObject {
         case .stopped, .failed:
             break
         }
+        // 测试假引擎模式必须显式提供 stub 路径——绝不回退到 App 内 bundled 真实 vd-engine
+        let fakeRunning = TestEnvironment.engineFakeRunningEnabled
+        if fakeRunning && TestEnvironment.enginePath == nil {
+            phase = .failed(message: "测试假引擎模式缺少 CLAMAWAKE_TEST_ENGINE_PATH")
+            return
+        }
         let enginePath = Self.engineURL().path
         guard FileManager.default.isExecutableFile(atPath: enginePath) else {
             phase = .failed(message: "找不到可执行的引擎 vd-engine（路径 \(enginePath)）")
@@ -86,9 +92,11 @@ final class EngineController: ObservableObject {
         }
         phase = .starting
         stopRequested = false
-        baselineDisplayIDs = Set(Self.onlineDisplayIDs())
+        if !fakeRunning {
+            baselineDisplayIDs = Set(Self.onlineDisplayIDs())
+            startPollTimer()
+        }
         stderrLock.lock(); stderrBuffer = Data(); stderrLock.unlock()
-        startPollTimer()
         do {
             caffeinateProcess = try spawnCaffeinate()
             engineProcess = try spawnEngine()
@@ -101,6 +109,11 @@ final class EngineController: ObservableObject {
             caffeinateProcess = nil
             stopPollTimer()
             phase = .failed(message: "启动失败：\(error.localizedDescription)")
+            return
+        }
+        if fakeRunning {
+            // 假引擎：进程已起（stub 常驻）即视为 running；不建真实虚拟屏、不查询 CoreGraphics/WindowServer
+            phase = .running(displayID: 0)
         }
     }
 

@@ -18,7 +18,12 @@ ClamAwake 的做法：给系统接一块自建的虚拟屏，合盖后由虚拟�
 
 ## 安装与使用（普通用户）
 
-三步：
+0.4.0 起，ClamAwake 的安装与前几次开关行为分两种状态（看 `status` 的 `gate_service`）：
+
+- **服务模式（`gate_service=ready`）**：安装时用一次管理员授权装好 root 掌闸服务 `com.clamawake.gate`；之后电池档（「任何情况都不睡」）的开关与退出走 App 内**确认窗**——点「允许」即可，**无需输入管理员密码**。服务只接受 ClamAwake 本体（CDHash 锁定）发来的 hold/release/state，只写固定参数的 `pmset -a disablesleep 0|1`。
+- **回退模式（`gate_service=not_installed|unavailable|mismatch`）**：未装服务或服务异常时自动回退 0.3.11 行为——改闸时弹系统管理员密码窗；两拍预告仍在。
+
+三步（手工 DMG）：
 
 1. 从 [Releases](../../releases) 下载最新的 `ClamAwake.dmg`，双击打开；
 2. 把 ClamAwake 拖进「应用程序」文件夹；
@@ -26,18 +31,27 @@ ClamAwake 的做法：给系统接一块自建的虚拟屏，合盖后由虚拟�
 
 点菜单栏图标 →「开启合盖不睡眠」，完成。之后合盖：机器继续跑任务，屏幕熄灭；点「关闭合盖不睡眠」或退出应用即恢复原状。
 
+- **安装掌闸服务（一次管理员授权）**：手工装了 DMG 的 App 一开始是回退模式——想开关免密，在菜单栏菜单「掌闸服务」→「安装掌闸服务（一次授权，之后开关免密）…」点一次管理员授权即可；或用单命令 `install.sh` 安装/升级（它自己会装服务，同样只需这一次授权）。
+- **单命令安装/升级（`install.sh`）**：`curl -fsSL https://github.com/zhangweijian97/ClamAwake/releases/latest/download/install.sh | sh` 也是两拍——首跑只输出预告（`needs_user_auth=yes` + `prompt_text`，退出码 5，不弹窗不改动）；把 `prompt_text` 转达用户、准备好后 **5 分钟内重跑**同一条命令，才弹这一次管理员授权窗。取消=退出码 4（未安装、未改动）；失败=退出码 1；成功后打印 `readme`。**安装/升级会同时把残留的禁睡闸清为 0**（实际 `SleepDisabled=1` 或旧 state owned → 先 `pmset 0` 并核对）；首跑 `prompt_text` 也会写明这一点与自动恢复条件。**升级后是否自动恢复由 root 自行判定**：只有升级前旧 root state 有效且 `desired=true` 且 `gate_owned=true`（确有活跃的经授权闸持有）才自动恢复保活并清本地 resume 键；否则（旧 0.3.11 首次升级、仅 plugged、残留闸、App 未运行、state 损坏）不自动恢复、删除本地 `resumeKeepAliveOnLaunch` 键，需用户手动开启（菜单点击或 CLI 两拍 + 确认窗）。
 - **右键单击菜单栏图标**：直接开启 / 关闭合盖不睡眠（隐藏快捷键，不进菜单；左键仍是打开菜单）；
-- **合盖不睡眠范围**：菜单里「开启合盖不睡眠」下面有两个选项，默认**任何情况都不睡**：开启与关闭时会各弹一次管理员授权（闸已在时免弹）——系统级禁睡随开关生灭，关掉就是真的恢复默认睡眠，合盖必不睡，无论插着电还是用电池；电脑基本不挪窝？选**只在充电时不睡**（零密码，不动系统设置）；
-- 授权行为随所选范围不同：「任何情况都不睡」的开关会各弹一次管理员密码（闸已在时免弹），系统级禁睡随开关生灭；「只在充电时不睡」全程不弹授权窗（虚拟屏镜像 + caffeinate 断言随开关生灭，结构上无残留）。全程不需要打开终端。
+- **合盖不睡眠范围**：菜单里「开启合盖不睡眠」下面有两个选项，默认**任何情况都不睡**：
+  - 服务模式：开关各弹一次 App 内**确认窗**（点「允许」，无需输入管理员密码；点「取消」或 120 秒不点=没改）；在菜单里点开关不弹确认窗、直接生效。
+  - 回退模式：开关各弹一次管理员密码窗（闸已在时免弹）。
+  - 系统级禁睡随开关生灭，关掉就是真的恢复默认睡眠，合盖必不睡，无论插着电还是用电池；电脑基本不挪窝？选**只在充电时不睡**（零密码，不动系统设置）。
+- **`mode` 切档与 `quit` 也进两拍**（CLI）：凡会改闸的 `start`/`stop`/`toggle`/`mode battery`/`mode plugged`/`quit`，首跑只预告、不弹窗（退出码 5）；转达后 5 分钟内重跑才弹确认窗/密码窗。取消或超时=不改闸：`mode` 整个换档不生效；`quit` 服务模式不退出（回退模式照旧退出，0.3.11 行为）。
+- **自动恢复以掌闸服务的 `desired` 为准**：服务模式正常开启后若 App 被杀/崩溃，重启会自动恢复保活与闸（不弹确认窗）；但 **quit 后不自动恢复**（`stop`/自动停止/`mode plugged` 之后同理，需手动再开）——伪造本地 `resumeKeepAliveOnLaunch` 默认值无效。`.resume` 决策带票据（绑定 decision/mode/路径/desired），**真正 hold 前再读一次 `desired`，非 true 不 hold**；`allowPlugged` 后改 `battery` 会被拒并回滚、清 resume 键；回退路径不会转成服务路径无确认 hold；2.5 秒重试每次重新评估 desired/mode。`status` 的 `gate_desired=yes|no|unknown` 用于判读。升级/安装不自动恢复时（见上）本地 resume 键会被清掉，回退模式的一贯本地键行为只在普通重启生效。
+- **崩溃/被杀与自动停止**：服务模式下 App 崩溃/被杀由掌闸服务自动撤闸（目标 ≤2 秒），自动停止也自动撤闸、无残留；回退模式保留 0.3.11 边界（自动停止不自动撤闸、无崩溃自愈，残留由菜单「恢复系统睡眠默认」或下次 `stop` 收）。
 - 想开机自启：菜单里勾选「登录时启动」；
-- 卸载：退出应用后，把 ClamAwake 从「应用程序」拖进废纸篓即可，无残留。若选了「任何情况都不睡」，卸载前先切到「只在充电时不睡」（撤销系统级禁睡），或手动执行 `sudo pmset -a disablesleep 0`。
+- **卸载掌闸服务（恢复密码授权）**：菜单「掌闸服务」→「卸载掌闸服务（恢复密码授权）…」，或 `sh install.sh --uninstall`（两拍 + 一次管理员授权）；卸载会先恢复默认睡眠并停止 ClamAwake，之后 App 自动回退管理员密码路径。**把 App 拖进废纸篓不会删除 root 服务文件**——卸载 App 前先卸载掌闸服务；漏删时服务无租约、空闲退出、不持有闸（安全），但 `/Library` 文件仍在（急救命令见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md)）。
+- 卸载 App：先卸载掌闸服务，退出应用后把 ClamAwake 从「应用程序」拖进废纸篓；若闸仍开着（`sleep_guard=on`），先点菜单「恢复系统睡眠默认」或手动 `sudo pmset -a disablesleep 0`。
 - **承诺分级**：「合盖必不睡」由「任何情况都不睡」保证（机制级）；「只在充电时不睡」的行为在 16 寸 MacBook Pro（M 系）上多日实测，不同机型 / 系统版本行为可能不同——遇到合盖仍入睡，请开 issue 反馈（附 `pmset -g log` 最近记录）。
+- **已知边界（如实写）**：DMG 仍是 ad-hoc 签名（无 Developer ID、未公证）；**ad-hoc 下管理员授权窗无法以密码学方式绑定安装载荷**，且 in-app 安装/修复/卸载仍会经管理员授权由 root 执行用户可写 App 内的 `gate-service.sh`（已做 root 暂存/复验/内联卸载等纵深防御，但无 Developer ID 下未密码学解决；残余风险见 [SECURITY.md](SECURITY.md)）；掌闸服务把 `pmset -a disablesleep` 当作独占资源，**不要同时用 LidKeep 或手工 `pmset` 改同一开关**；同级用户进程仍可运行/驱动 ClamAwake 本体（改闸命令受两拍 + 确认窗约束，测试钩子只在测试签名副本生效；关闭方向是安全方向）。
 
-> 当前 DMG 为免签分发（ad-hoc 签名），所以首次打开需要第 3 步的右键操作；正式签名公证后会省去这一步。安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)。
+> 当前 DMG 为免签分发（ad-hoc 签名），所以首次打开需要第 3 步的右键操作；正式签名公证后会省去这一步。安全边界与漏洞报告见 [SECURITY.md](SECURITY.md)；掌闸服务的机制、状态字段与排障见下文「掌闸服务（0.4.0 起）」。
 
 ## 自动停止（0.3.11 起）
 
-> 版本注记：0.3.11 尚未发版，当前 Release（0.3.10）不含本节功能；发版后以 Releases 页为准。
+> 版本注记：0.4.0 尚未发版，当前 Release（0.3.10）不含本节功能；发版后以 Releases 页为准。0.3.11 的自动停止规则在 0.4.0 继续有效，收尾边界按服务模式/回退模式分双态（见下）。
 
 0.3.11 新增三条自动停止规则：到点或越线后**自动停掉保活**（虚拟屏消失、caffeinate 断言退出），不再需要你盯着。默认开启电量与过热保护，倒计时默认关。
 
@@ -61,15 +75,43 @@ ClamAwake countdown off|0|<1-1440>     # 倒计时自动停止（分钟；开启
 
 三条命令都不弹窗、不走两拍授权，执行后直接返回最新 `status`。新字段：`battery_stop=20|off`、`thermal_stop=on|off`、`countdown=off|<分钟>`、`countdown_remaining=<剩余秒数>`（仅运行中且有倒计时）、`last_auto_stop=` 或 `battery|thermal|countdown`。事件写入 `~/Library/Logs/ClamAwake/shell.log`（单行 `auto-stop reason=<原因> <key=value 读数>` 或 `start-blocked reason=<原因> <读数>`，带 ISO8601 时间戳，如 `auto-stop reason=battery battery_percent=25 threshold=30`；无 `detail` 字段，每次预检拒开都写一行）；桌面通知是 best-effort，锁屏/勿扰/通知权限受限时可能不显示，以 `status`、菜单与日志为准。
 
-**电池档的边界与承诺分级（重要）**：
+**电池档的边界与承诺分级（重要；0.4.0 起分双态）**：
 
 - **插电档自动停止 = 完整停止**：虚拟屏消失、`caffeinate` 退出、`protecting=no`，零授权、无残留。
-- **电池档自动停止 = 停保活，不自动撤系统级禁睡闸**：停掉引擎与断言（`protecting=no`），但 `sleep_guard` 可能仍为 `on`——无人在场时不会弹撤闸授权窗。此时机器仍被 pmset 闸保持唤醒，菜单会显示「⚠ 系统级禁睡仍开着（合盖不睡但屏幕会亮着）」与「恢复系统睡眠默认」出口：在场时点它并输入管理员密码即可恢复默认睡眠（或下次手动「关闭合盖不睡眠」/退出时一并撤闸）。
-- **因此，电池档的低电量阈值不构成防过放保护**：它只保证停掉虚拟屏与断言，不能保证机器恢复睡眠或电池不再下降；热压力停止同样只卸载虚拟屏负载、不保证降温。无人值守自动撤闸留给后续能力（`goal-18b9e3`）。
+- **电池档自动停止 = 看 `gate_service`**：
+  - **服务模式（`gate_service=ready`）**：App 会经掌闸服务自动撤闸并清自动恢复授权——`sleep_guard=off`、`gate_lease=none`、`gate_desired=no`、无残留，下次启动不自动恢复（`shell.log` 有 `gate-write path=service action=release source=auto`）；不弹确认窗。release 失败会记 `auto-release-failed` 并重试 1 次，仍失败时菜单显示残留警告，用「恢复系统睡眠默认」或下次 `stop` 收。
+  - **回退模式（未安装/不可用/不匹配）**：保留 0.3.11 边界——停掉引擎与断言（`protecting=no`），但 `sleep_guard` 可能仍为 `on`；无人在场时不会弹撤闸授权窗。此时机器仍被 pmset 闸保持唤醒，菜单显示「⚠ 系统级禁睡仍开着（合盖不睡但屏幕会亮着）」与「恢复系统睡眠默认」出口：在场时点它并输入管理员密码即可恢复默认睡眠（或下次手动「关闭合盖不睡眠」/退出时一并撤闸）。
+- **因此，电池档的低电量阈值不构成防过放保护**：它只保证停掉虚拟屏与断言，不能保证机器恢复睡眠或电池不再下降；热压力停止同样只卸载虚拟屏负载、不保证降温。
 
 **重启语义**：规则配置（开关、阈值、倒计时时长）持久保存；倒计时截止时间只存内存，使用单调时钟计时，app 重启或 `resumeKeepAliveOnLaunch` 恢复保活时**从进入运行态重新起算**；停止或启动失败会清掉倒计时，改电量/热规则不重置倒计时。`last_auto_stop` 同样是进程内值，重启应用后为空；跨重启查事件看 `shell.log`。
 
-**验证状态**：单测与注入读数/假闸的集成测试已通过（15 例 / 98 项）；**过夜级验证、真实低电、真实热压力与真实 pmset 授权窗场景尚未实机测试**，详见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
+**验证状态（0.4.0，独立复评通过后最终，2026-12-29 15:00 收口）**：独立评审发现 C-1/C-2/I-1..I-5 与 Minor 已修复；**复评（评审记录「复评（修复后）」14:48–15:12）通过：spec ✅ 通过（附发布前条件）/ 质量 approved；新增 Critical 0 / Important 0；上轮问题全关闭；新增 Minor 3 + 测试观察 1 记 ledger（非阻断）**。读数：单元测试 202/202（App 105 + Gate 97）、安装脚本测试 572/572、服务集成 e2e（假引擎）**1016 PASS / 0 FAIL（场景 1–21，新增 20 C-2 / 21 I-1；单实例）**、自动停止回归（假引擎）98/0；**最终构建 15:00**（0.4.0/12/协议 1）：App CDHash `365d0487…`、daemon `1edf5651…`，**DMG 15:00 重建**、`hdiutil verify` VALID、DMG 内 App/daemon == dist（复评独立核对）。C-1 的 symlink/裸路径负例由 `GateEnvironmentTests` + 复评独立隔离实证 + e2e 场景 1 静态断言覆盖（e2e 不跑 symlink 实机负例）。**自动化集成使用假引擎 stub，不启动真实 vd-engine、不建虚拟屏**；**真实 vd-engine 建屏与合盖、真实管理员授权/确认窗点击、真实 pmset 写入、真实重启/断电、NSAlert 真点击、旧版 0.3.11 换装均未实机测试**，实机验收 B–N 待做；**测试注意：`gate-service-e2e.sh`/`auto-stop-e2e.sh` 不可并发（共享固定 defaults 域/全局 pkill 互踩），须单实例串行**；发布前条件：15:00+ 单实例全量 e2e 收口与实机 A–N，详见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
+
+## 掌闸服务（0.4.0 起）：开关免密、自动撤闸与自动恢复
+
+0.4.0 新增一个 root 守护进程 `com.clamawake.gate`（装在 `/Library/PrivilegedHelperTools/`，plist 在 `/Library/LaunchDaemons/`；`RunAtLoad=true`、launchd 按需拉起、空闲退出），由安装时的一次管理员授权装好。目的是：电池档开关与退出不再每次都输管理员密码，并让 App 崩溃/被杀/自动停止时闸能自己撤掉。
+
+- **它做什么**：只接受 ClamAwake 本体（Hardened Runtime + CDHash 锁定）发来的 `hold` / `release` / `state` 三种消息；只写固定参数的 `pmset -a disablesleep 1|0`（没有执行任意命令或传 pmset 参数的入口）。连接即租约：App 进程活着租约就在，连接断（被杀/崩溃）= 租约释放 = 闸自动撤。
+- **它不做什么**：不由它启动引擎/虚拟屏/登录项/`vd-engine`；不联网；不读用户文件；不提供任何「任意 root 命令」能力。
+- **两拍与确认窗**：会改闸的 CLI 命令（`start`/`stop`/`toggle`/`mode battery`/`mode plugged`/`quit`）仍走两拍（首跑 exit 5 预告）；第二拍在服务模式弹 App 内确认窗（允许/取消，120 秒超时=取消，点「允许」无需输入管理员密码），回退模式弹管理员密码窗。菜单/右键/自动停止/启动恢复不弹确认窗。
+- **取消语义**：开启类回滚（回 `phase=stopped`）；关闭类保持原状；`mode` 整个换档不生效；`quit` 服务模式不退出（回退模式照旧退出）。
+- **`status` 新增 5 个只读字段**（旧字段与顺序不变，追加在 `last_auto_stop` 之后）：
+
+| 字段 | 值 | 含义 |
+|---|---|---|
+| `gate_service` | `ready` / `not_installed` / `unavailable` / `mismatch` | 掌闸服务状态：就绪 / 未安装 / 有 pin 但服务不可达或被拒 / 协议版本不匹配 |
+| `gate_lease` | `held` / `none` | 本 App 当前是否持有服务租约 |
+| `gate_pending` | `confirm` / `apply` / 空 | `confirm`=确认窗等点击；`apply`=密码窗/RPC/落闸/重连在途；空=空闲 |
+| `gate_last_result` | `applied` / `cancelled` / `timeout` / `failed` / 空 | 最近一次闸操作结果（空=本次启动后无闸操作或新操作已开始） |
+| `gate_desired` | `yes` / `no` / `unknown` | root state 的自动恢复授权；回退模式恒 `unknown` |
+
+- **`gate_service` 与回退**：`not_installed`（未装/已卸载）→ 回退密码路径，菜单给安装入口；`unavailable`（有 pin 但服务不可达/被拒/被 bootout；或 App 被改内容/Info.plist 未重签导致 SecCode 校验失败、换了构建重签后 CDHash 不匹配）→ 回退密码路径，菜单「修复掌闸服务（重新授权）…」重钉；`mismatch`（协议版本不等）→ 回退密码路径，需重装匹配版本。入口探测对 `unavailable` 会短重试一次（总 ≤ ~1.15 秒），减少 daemon 空闲退出后冷启动的误回退。已持租约后服务失联：App 约 4 秒内重连（仅当 `gate_desired=yes`），失败则回滚保活（停引擎、清 resume、`gate-lease-lost action=rollback`）。**操作入口一旦探测为 ready 后 RPC 失败不回退弹密码窗**，按失败语义处理，下次入口再回退。
+- **自动恢复（`desired` 是唯一授权）**：`desired=true` 表示「上次用户显式开启的持有尚未被显式关闭」；只有此时 App 启动或重连才会自动 hold（不弹确认窗）。**`.resume` 在评估时签发绑定 decision/mode/路径/desired 的票据，真正 hold 前再读一次 daemon `state.desired`，非 true 不 hold**；`allowPlugged` 后改 `battery` 被拒并回滚清 resume 键；回退路径不会转成服务路径无确认 hold；2.5 秒重试每次重新评估（评审 C-2）。`stop`/`quit`/自动停止/`mode plugged`/引擎收尾会把它置 false——**服务模式下 quit 后不自动恢复**，需手动再开。本地 `resumeKeepAliveOnLaunch` 只是提示：`desired=false` 时伪造 `defaults write com.clamawake.app resumeKeepAliveOnLaunch -bool true` 不启动、不 hold、不弹确认窗，App 会清本地键并记 `resume-denied reason=desired-false`；`gate_desired` 读不到时 fail-closed（不自动启动，记 `resume-deferred reason=desired-unknown`）。**升级/安装由 root 自行读取旧 root state 与实际 `pmset` 决定**：仅当旧 state 有效且 `desired=true` 且 `gate_owned=true` 才 `resume_desired=1`（自动恢复 battery 保活）；旧 0.3.11 首次升级、plugged 保活、残留闸、App 未运行、state 损坏 → `resume_desired=0`，`install.sh` 删除本地 resume 键、不自动拉起保活，需手动开启（评审 I-2）。
+- **崩溃与断电自愈（仅服务模式）**：App 被杀/崩溃 → 内核断连 → 服务撤闸（目标 ≤2 秒；`gate.log` 有 `disconnect-release … desired=kept`），`desired` 保留，重启 App 自动恢复；服务 daemon 被杀/崩溃 → launchd 重启并启动对账（闸置 0、`desired` 保留）→ App 重连 hold；App 与服务同时死/断电/强制重启 → 下次服务启动（开机 `RunAtLoad`）先对账撤闸。**回退模式没有这些自愈**。
+- **卸载/回退**：菜单「掌闸服务」→「卸载掌闸服务（恢复密码授权）…」或 `sh install.sh --uninstall`（两拍 + 一次管理员授权）会清除 `/Library/LaunchDaemons/com.clamawake.gate.plist`、`/Library/PrivilegedHelperTools/com.clamawake.gate`、`/Library/Application Support/ClamAwakeGate/`（pin/state）、`/Library/Logs/ClamAwakeGate/`，并把闸恢复为 0；之后 App 立刻回退管理员密码路径。手工急救命令见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md)。
+- **排障入口**：App 日志 `~/Library/Logs/ClamAwake/shell.log`（`gate-*`/`resume-*` 行）；服务日志 `/Library/Logs/ClamAwakeGate/gate.log` 与 `stdio.log`；`launchctl print system/com.clamawake.gate`；state `/Library/Application Support/ClamAwakeGate/state.plist`（`desired`/`gate_owned`）。常见问题（unavailable/mismatch/残留/重钉/自动恢复不生效）见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md)。
+- **测试环境变量**：全部 `CLAMAWAKE_TEST_*`（含 `CLAMAWAKE_TEST_ENGINE_PATH`/`CLAMAWAKE_TEST_ENGINE_FAKE_RUNNING` 假引擎等 12 个变量）仅在**测试签名副本**生效：`CLAMAWAKE_TEST_PORT` 已设、`Bundle.main.bundleIdentifier` 非 nil 且 ≠ `com.clamawake.app`、**本进程代码签名 identifier == bundle id 且 ≠ 生产 id**（评审 C-1 起不再只靠 bundle id 字符串——symlink/裸路径/改 Info.plist 不重签都不生效）。**不要在生产安装环境设置它们**。
+- **独占 pmset**：掌闸服务把 `pmset -a disablesleep` 当作独占资源——hold 会把闸置 1（即使别处已置 1 也接管所有权），release 归零时会把闸置 0（即使原本是别处设的）。**不要同时用 LidKeep 或手工 pmset 改写同一开关**。
 
 **到这里，你的安装和使用就全部完成了。**后面的章节是写给命令行用户和想了解实现原理的读者的——使用菜单栏应用的你，不需要阅读它们。
 
@@ -86,18 +128,19 @@ ClamAwake countdown off|0|<1-1440>     # 倒计时自动停止（分钟；开启
 菜单栏应用本身也能被命令行驱动：命令发给正在运行的 app，走的是与菜单、右键完全相同的那条路径，开关状态与图标同步，不会出现两套机制。
 
 ```sh
-/Applications/ClamAwake.app/Contents/MacOS/ClamAwake status      # phase / display_id / protecting / login / sleep_guard / mode / power / battery_stop / thermal_stop / countdown / countdown_remaining / last_auto_stop
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake status      # phase / display_id / protecting / login / sleep_guard / mode / power / battery_stop / thermal_stop / countdown / countdown_remaining / last_auto_stop / gate_service / gate_lease / gate_pending / gate_last_result / gate_desired
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake start --wait # 开合盖不睡眠，等到建屏完成或失败
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake stop
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake toggle      # 同右键
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake login on|off
-/Applications/ClamAwake.app/Contents/MacOS/ClamAwake mode plugged|battery   # battery=任何情况都不睡（开关时各需一次授权，闸随开关生灭）；plugged=只在充电时不睡
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake mode plugged|battery   # battery=任何情况都不睡（改闸时两拍：服务模式确认窗点允许免密，回退模式管理员密码窗）；plugged=只在充电时不睡
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake battery-stop on|off|<5-95>   # 电量低时自动停止（默认 20%，仅用电池时）
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake thermal-stop on|off          # 过热时自动停止（默认开，热压力 serious 及以上）
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake countdown off|0|<1-1440>     # 倒计时自动停止（分钟；默认关，运行时起算）
+/Applications/ClamAwake.app/Contents/MacOS/ClamAwake quit        # 退出应用（服务模式有闸时两拍 + 确认窗；取消/超时不退出）
 ```
 
-app 没在运行时，除 `quit` 外的命令会先用 `open -b com.clamawake.app` 拉起它再执行；输出是 `key=value` 行，可直接给脚本消费。
+app 没在运行时，除 `quit` 外的命令会先用 `open -b com.clamawake.app` 拉起它再执行；输出是 `key=value` 行，可直接给脚本消费。**0.4.0 起**：会改闸的 `start`/`stop`/`toggle`/`mode`/`quit` 都走两拍（首跑 exit 5 预告，第二拍才弹窗）；服务模式弹 App 内确认窗（点允许免密），回退模式弹管理员密码窗；`status` 追加 `gate_service`/`gate_lease`/`gate_pending`/`gate_last_result`/`gate_desired` 五行（语义见上文「掌闸服务」节）。
 
 ### 快速上手（命令行）
 
@@ -230,13 +273,16 @@ DSH 插件已独立成仓：[zhangweijian97/dsh-clamawake](https://github.com/zh
 
 智能体说明书（动手前先读，运行时课的本体）：`ClamAwake readme`——装机后即可取；本节（README 文件）是路标。
 
-### 安装（agent 可直接执行）
+### 安装（agent 可直接执行，需一次管理员授权）
 
-普通用户装的那份 `.app`，你也可以装——不用 sudo，不用终端交互：
+普通用户装的那份 `.app`，你也可以装——但 0.4.0 起安装会**弹一次管理员密码窗**（装 root 掌闸服务 `com.clamawake.gate`）；之后电池档开关与退出只需在 App 内确认窗点「允许」（无需输入管理员密码）。不能代输密码、也不能绕过授权：
 
 ```sh
-# 单命令安装（首选）：
+# 单命令安装（首选；两拍：首跑只预告、exit 5，不弹窗不改动）：
 curl -fsSL https://github.com/zhangweijian97/ClamAwake/releases/latest/download/install.sh | sh
+# 首跑输出 needs_user_auth=yes + prompt_text=…、退出码 5：
+#   把 prompt_text 原话转达用户，等他说准备好，5 分钟内重跑同一条命令才弹这一次管理员授权窗。
+#   取消=退出码 4（未安装、未改动）；失败=退出码 1；成功=装好/换装并恢复保活、打印 readme。
 
 # DMG 手动安装（备选，单命令不可用时）：
 # 已经装过就跳过，别覆盖正在运行的应用
@@ -250,49 +296,63 @@ hdiutil detach "/Volumes/ClamAwake"
 /Applications/ClamAwake.app/Contents/MacOS/ClamAwake status   # 顺带把应用拉起来并打印状态
 ```
 
-- `/Applications` 对管理员账号可写（`drwxrwxr-x root:admin`），不需要 sudo；
+- **已装旧版（如 0.3.11）要升级 / 开关免密** → 仍运行 `install.sh`（它换装并装掌闸服务，同样只需一次授权）；已装 0.4.0 且服务 ready 才可跳过。只 `cp -R` App 不装服务只会得到回退模式。
+- **手工 DMG 用户**：拖进 `/Applications` 后只是回退模式（电池档仍走管理员密码）。想开关免密，让用户点菜单栏菜单「掌闸服务」→「安装掌闸服务（一次授权，之后开关免密）…」，弹一次管理员授权窗；装好后 `status` 的 `gate_service=ready`，之后开关免密（确认窗）。卸载走菜单「卸载掌闸服务（恢复密码授权）…」或 `sh install.sh --uninstall`。
+- `/Applications` 对管理员账号可写（`drwxrwxr-x root:admin`），不需要 sudo；**但装掌闸服务需要一次管理员授权**（`install.sh` 两拍 / 菜单安装）。
 - 这条路径依赖「curl 下载的产物不带隔离标记」。若目标机器仍弹「未验证的开发者」，让用户手动右键打开一次即可——**不要用 `xattr -d com.apple.quarantine` 去清标记**；
-- 版本对账：`/Applications/ClamAwake.app/Contents/Resources/vd-engine version`；
+- 版本对账：`/Applications/ClamAwake.app/Contents/Resources/vd-engine version`（0.4.0）；`status` 的 `gate_service`（`not_installed`/`ready`/`unavailable`/`mismatch`）；
 - 下文出现的 `ClamAwake` 指 `/Applications/ClamAwake.app/Contents/MacOS/ClamAwake`，`vd-engine` 指 `/Applications/ClamAwake.app/Contents/Resources/vd-engine`；
-- 如果你的运行环境支持 skill，仓库里的 `skills/clamawake/SKILL.md` 是同一套操作的技能形态。
+- 如果你的运行环境支持 skill，仓库里的 `skills/clamawake/SKILL.md` 是同一套操作的技能形态；`ClamAwake readme`、SKILL 与本节三面同向维护。
 
 ### 决策表（用户意图 → 动作）
 
 | 用户说的 | 你做的 |
 |---|---|
-| 合盖继续跑 / 别让电脑睡 | `ClamAwake start --wait`，再 `status` 确认 `protecting=yes` |
+| 合盖继续跑 / 别让电脑睡 | 先按原话与 `status` 的 `power` 选档（见下），`start --wait`，再轮询 `status` 确认 `protecting=yes`（服务模式另看 `gate_lease=held`、`gate_pending=` 空、`gate_last_result=applied`） |
 | 跑完这个任务就关 | 同上；收尾由你负责（见「收尾」）。默认已有电量/过热自动停止；想让它到点自己停，可在 `start` 前设 `countdown`（15/30/60 或 1–1440 分钟，默认不限时） |
 | 想限时跑 / 到点自动停 | `ClamAwake countdown 15`（或 30/60/1–1440 分钟；运行中改值从头计时）再 `start --wait`；`countdown off` 取消 |
 | 电池/过热自动停太吵或要关 | `battery-stop off` / `thermal-stop off`；重新打开用 `on` 或直接给阈值 `battery-stop 25` |
-| 不用了 / 想省电 | `ClamAwake stop` |
-| 为什么合盖还是睡了 | `vd-engine doctor` 看 `lid_sleep`，再读 `status` 的 `mode` 与 `power` |
+| 不用了 / 想省电 | `ClamAwake stop`（CLI 两拍；服务模式确认窗点允许=关干净；取消=关闭未发生） |
+| 为什么合盖还是睡了 | `vd-engine doctor` 看 `lid_sleep`，再读 `status` 的 `mode`、`power` 与 `gate_*` |
 | 开机自启 | `ClamAwake login on` |
+| 看服务状态 / 修复 / 卸载 | `status` 的 `gate_service`；异常走菜单「掌闸服务」→「修复掌闸服务（重新授权）…」；卸载走菜单或 `install.sh --uninstall` |
 
 `mode` 两个值按「覆盖范围」起名，按字面猜会错：
 
 | 值 | 真实语义 | 授权 |
 |---|---|---|
-| `mode battery`（默认） | **任何情况都不睡**（用电池也保） | 首次需人类授权一次（你不能代输密码） |
-| `mode plugged` | **只在充电时不睡**（电池上合盖会睡） | 全程零授权 |
+| `mode battery`（默认） | **任何情况都不睡**（用电池也保） | 改闸时两拍 + App 确认窗（点「允许」，无需输入管理员密码）；闸已在（已持租约）则免弹；回退模式为两拍 + 系统管理员密码窗（你不能代输密码） |
+| `mode plugged` | **只在充电时不睡**（电池上合盖会睡） | 零授权；从 battery 切换且持租约/闸在 → 两拍 + 确认窗（回退模式两拍 + 密码窗） |
 
-选档规则：用户在电池上也要合盖不睡 → `battery`，把管理员授权那一步交回用户；只是插电跑任务 → `plugged`。
+选档规则：用户在电池上也要合盖不睡 → `battery`，把授权/确认那一步交回用户；只是插电跑任务 → `plugged`。**顺序重要**：`start` 用当前档位——先 `mode` 好再 `start --wait`。
 
-电池档开启会弹授权窗：允许=保活生效（`status` 读 `protecting=yes` 且 `sleep_guard=on`）；不允许=保活不会开启（回到关闭态），想开再 `start` 一次。
+电池档开启/关闭会弹窗：服务模式弹 App 内**确认窗**（允许=保活生效/闸生效，`status` 读 `protecting=yes` 且 `sleep_guard=on`；取消或 120 秒不点=开启回滚到 `phase=stopped`）；回退模式弹系统管理员密码窗（允许=生效；不允许=回滚，想开再 `start` 一次）。**`mode` 切换与 `quit` 凡会改闸也进两拍**（0.3.11 的「mode/quit 不进两拍」已作废）：取消/超时=`mode` 整个换档不生效、`quit` 服务模式不退出（回退模式 quit 取消仍照退，0.3.11 旧行为）。
 
-**自动停止（默认开，不弹窗、不进两拍）**：电池档用电池时电量 `<=` 阈值（默认 20%，可配 5–95）、或热压力到 `serious` 及以上（`thermal-stop off` 可关）会自动停掉保活；倒计时默认关，`countdown 15|30|60|<分钟>` 可设 1–1440 分钟（`countdown off` 或 `countdown 0` 取消）。读 `status` 的 `battery_stop` / `thermal_stop` / `countdown` / `last_auto_stop`，自动停止后 `last_auto_stop=battery|thermal|countdown`、`protecting=no`，事件在 `~/Library/Logs/ClamAwake/shell.log`（`auto-stop reason=… <读数>` 行）。**运行中/启动中再执行 `start` 是纯空操作**（不跑预检、不清 `last_auto_stop`、不发通知、不写日志）。开启前会用同一策略预检：已越线时 `start` 被拒开（`phase=stopped`、`last_auto_stop=battery|thermal`、日志 `start-blocked reason=… <读数>`），不建屏、不弹授权、也不出两拍预告；被拒会清掉旧的两拍预告标记，条件恢复后下一次 `start` 必须重新从 `exit 5` 预告开始；预检拒开不写也不清 `resumeKeepAliveOnLaunch`（若原为 true 则保留，下次启动条件满足时再尝试恢复）。**`last_auto_stop` 同时承载自动停止与预检拒开两种原因**——菜单分别显示「上次自动停止：…」/「上次未开启：…」，日志分别看 `auto-stop` / `start-blocked` 行。**电池档自动停止不自动撤系统级禁睡**：`sleep_guard=on` 残留时机器仍不睡，这不是干净收尾——请用户在场点菜单栏「恢复系统睡眠默认」并输密码（或再走一次 `stop` 授权）；低电量阈值在电池档不构成防过放保护。通知是 best-effort，不作判读依据。`last_auto_stop` 是进程内值，重启即空，跨重启看日志。
+**自动停止（默认开，不弹窗、不进两拍）**：电池档用电池时电量 `<=` 阈值（默认 20%，可配 5–95）、或热压力到 `serious` 及以上（`thermal-stop off` 可关）会自动停掉保活；倒计时默认关，`countdown 15|30|60|<分钟>` 可设 1–1440 分钟（`countdown off` 或 `countdown 0` 取消）。读 `status` 的 `battery_stop` / `thermal_stop` / `countdown` / `last_auto_stop`，自动停止后 `last_auto_stop=battery|thermal|countdown`、`protecting=no`，事件在 `~/Library/Logs/ClamAwake/shell.log`（`auto-stop reason=… <读数>` 行）。**运行中/启动中再执行 `start` 是纯空操作**（不跑预检、不清 `last_auto_stop`、不发通知、不写日志）。开启前会用同一策略预检：已越线时 `start` 被拒开（`phase=stopped`、`last_auto_stop=battery|thermal`、日志 `start-blocked reason=… <读数>`），不建屏、不弹授权、也不出两拍预告；被拒会清掉旧的两拍预告标记，条件恢复后下一次 `start` 必须重新从 `exit 5` 预告开始；预检拒开不写也不清 `resumeKeepAliveOnLaunch`（若原为 true 则保留，下次启动条件满足时再尝试恢复；服务模式还须 `desired=true`）。**`last_auto_stop` 同时承载自动停止与预检拒开两种原因**——菜单分别显示「上次自动停止：…」/「上次未开启：…」，日志分别看 `auto-stop` / `start-blocked` 行。**自动停止的收尾分双态**：服务模式（`gate_service=ready`）自动撤闸并清自动恢复授权——`sleep_guard=off`、`gate_lease=none`、`gate_desired=no`、无残留（`shell.log` 有 `gate-write path=service action=release source=auto`）；回退模式（未安装/不可用/不匹配）保留 0.3.11 边界——**电池档自动停止不自动撤系统级禁睡**，`sleep_guard=on` 残留时机器仍不睡，这不是干净收尾，请用户在场点菜单栏「恢复系统睡眠默认」并输密码（或再走一次 `stop` 授权）。低电量阈值在电池档不构成防过放保护。通知是 best-effort，不作判读依据。`last_auto_stop` 是进程内值，重启即空，跨重启看日志。
 
 ### 授权两拍（退出码 5）
 
-会弹管理员授权窗的 `start` / `stop`（电池档且闸状态需要变化）走两拍：
+会弹窗/确认窗的命令——`start` / `stop` / `toggle` / `mode battery` / `mode plugged` / `quit` 中凡会改闸的——都走两拍：
 
 1. 首跑**不执行、不弹窗**：stdout 输出 `needs_user_auth=yes` 与 `prompt_text=…`，退出码 **5**；
 2. 把 `prompt_text` 里的原话转达用户，等他说准备好，再重跑同一条命令（5 分钟内有效）——第二拍才真正执行并弹窗。
 
-跳过转达直接重跑=预告失效，用户会被突然的弹窗打断；超过 5 分钟重跑重新走第一拍。闸已是目标值（免弹路径）不进两拍，直接执行。`install.sh` 换装时的 quit 撤闸 / 恢复补闸按同一协议预告（同样退出码 5）；**手动 `quit` 命令与 `mode` 切换的授权弹窗不进两拍**（弹窗前无预告——观察结论，是否纳入=改进候选）。
+`prompt_text` 写明窗口类型：服务模式含「确认窗」「无需输入管理员密码」（App 内确认窗，点允许免密）；回退模式含「管理员授权窗」「输密码」（系统密码窗）。跳过转达直接重跑=预告失效，用户会被突然的弹窗打断；超过 5 分钟重跑重新走第一拍。闸已是目标值（免弹路径）不进两拍，直接执行。`install.sh`（安装/卸载）也走同一协议预告（同样退出码 5）。非闸命令（`status`、`login`、`battery-stop`、`thermal-stop`、`countdown`、`readme`、`help`）永不进两拍；菜单/右键/自动停止/退出收尾不弹确认窗。
 
-**授权飞行中的 `status` 是快照**：第二拍返回时弹窗还在等用户输密码，此刻的 `status` 是飞行前旧值（「进行中」不是「没做」）——输完密码落定后重跑 `status`，以 `protecting`/`sleep_guard` 终态行判读（2026-11-23 实弹：抢读把已成功的撤闸误读成未发生）。
+**第二拍立即返回状态快照**：不要报「已生效」——轮询 `status`（0.5–1s 间隔，最多约 150s 覆盖 120 秒确认窗超时）直到 `gate_pending=` 为空且 `gate_last_result` 落定（`quit` 则等进程消失/控制端口不可达）。`gate_pending=confirm`=确认窗等点击；`gate_pending=apply`=密码窗/RPC/落闸/重连在途；飞行中不要抢读终态。
+
+**取消/超时 = 不改闸**（`gate_last_result=cancelled|timeout`）：开启类回滚（`phase=stopped`、`resumeKeepAliveOnLaunch=false`）；关闭类保持原状（运行中 `protecting=yes`、`sleep_guard=on`、`gate_lease=held`）；`mode` 整个换档不生效；`quit` 服务模式不退出、保活与闸不变（回退模式 quit 取消仍照退）。
 
 `ClamAwake readme` ——输出智能体说明书（动手前先读；三时刻最小集+禁言单+验收，运行时面）。
+
+### 服务模式、确认窗、自动恢复与卸载（0.4.0）
+
+- **两条路径**：`status` 的 `gate_service` 为 `ready` → 服务路径（App 确认窗）；`not_installed`/`unavailable`/`mismatch` → 回退 osascript 管理员密码路径（0.3.11 行为）。`unavailable` 常见于 pin 与当前 App 的 CDHash 不匹配（手工只拷 App/换了构建/服务被 bootout）；`mismatch` 为协议版本不等。入口探测为 ready 后 RPC 失败**不回退弹密码窗**，按失败处理、下次入口再回退；已持租约后服务失联 → App 约 4 秒内重连（仅 `gate_desired=yes`），失败回滚保活并记 `gate-lease-lost action=rollback`。
+- **新 status 字段（只读，追加在 `last_auto_stop` 之后）**：`gate_service=ready|not_installed|unavailable|mismatch`、`gate_lease=held|none`、`gate_pending=confirm|apply|空`、`gate_last_result=applied|cancelled|timeout|failed|空`、`gate_desired=yes|no|unknown`。
+- **自动恢复以 root `desired` 为准**：服务模式下本地 `resumeKeepAliveOnLaunch` 只是提示——**伪造 resume 无效**（`desired=false` 时 `defaults write com.clamawake.app resumeKeepAliveOnLaunch -bool true` 不启动、不 hold、不弹确认窗，App 清本地键并记 `resume-denied reason=desired-false`）；**服务模式 quit 后不自动恢复**（`stop`/自动停止/`mode plugged` 后同理；重启需手动 `start` 两拍）。崩溃/被杀后若上次显式开启且未显式关闭（`desired=true`）→ 重启 App 自动恢复保活与闸（不弹确认窗）。**`.resume` 自带票据（绑定 decision/mode/路径/desired），hold 前再读一次 `state.desired`，非 true 不 hold**；`allowPlugged` 后改 `battery` 被拒并回滚清 resume 键；回退路径不转服务路径无确认 hold；2.5s 重试每次重新评估（C-2）。`gate_desired` 读不到 → fail-closed（`resume-deferred reason=desired-unknown`，不自动启动）。**升级/安装**：root 只认旧 root state（`desired=true` 且 `gate_owned=true` 且 state 有效）才接续自动恢复；旧 0.3.11 首次升级、plugged、残留闸、App 未运行 → `resume_desired=0`，删除本地 resume 键、不自动恢复，需手动 `start`（两拍）或菜单开启（I-2）。回退模式沿用本地键旧行为（升级后本地键被删，同样不自动恢复）。
+- **自动停止/崩溃双态**：服务模式自动停止自动撤闸并清 desired（`sleep_guard=off`、`gate_lease=none`、`gate_desired=no`、无残留）；App 崩溃/被杀 → 断连自动撤闸（目标 ≤2s）、desired 保留；daemon 崩溃 → launchd 重启对账，App 重连 hold。回退模式保留 0.3.11 边界（自动停止不自动撤闸、无崩溃自愈、残留由菜单出口/下次 stop 收）。
+- **卸载/回退**：菜单「掌闸服务」→「卸载掌闸服务（恢复密码授权）…」，或 `sh install.sh --uninstall`（两拍 + 一次管理员授权）；卸载后 `gate_service=not_installed`，改闸自动回退管理员密码路径；卸载清理 `/Library` 服务文件与日志、`state` 删除即 desired 消失。先卸载服务，再删 App（拖废纸篓不删 root 文件）。服务异常时菜单给「修复掌闸服务（重新授权）…」（重钉=一次管理员授权）。
+- **测试环境变量门禁**：全部 `CLAMAWAKE_TEST_*` 仅在**测试签名副本**生效——`CLAMAWAKE_TEST_PORT` 已设、`Bundle.main.bundleIdentifier` 非 nil 且 ≠ `com.clamawake.app`、**本进程代码签名 identifier == bundle id 且 ≠ 生产 id**（四条件同时成立；symlink/裸路径启动真构建、改 Info.plist 不重签都不生效；评审 C-1）。生产安装环境**不要设置**。
 
 ### 退出码语义（以源码与实测为准）
 
@@ -372,16 +432,23 @@ kill -TERM "$ENGINE_PID"
 
 ### 收尾（不要留残留）
 
-- 你开的保活由你关：任务结束或用户说「可以了」→ `stop`；
-- 收尾判据：`status` 的 `protecting=no` **且** `sleep_guard=off`，且 `vd-engine list` 里没有 `kya=yes` 的屏；保活在运行中手动 `stop`（电池档）会弹授权窗：输密码=关干净，点不允许=关闭没有发生、保活继续（`protecting=yes`），想关再 stop 一次；
-- 若任务期间发生自动停止（`protecting=no` 且 `last_auto_stop=battery|thermal|countdown`）：插电档已完整收尾；**电池档要再读 `sleep_guard`——仍为 `on` 时不算干净**，提醒用户点菜单「恢复系统睡眠默认」并输密码（或再 `stop` 一次走授权），直到 `sleep_guard=off`；若已是自动停止后的残留态（`protecting=no` + `sleep_guard=on`），再 `stop` 只是撤闸，点不允许=闸仍在、保活仍是停的（不要报成「保活还在跑」）；
-- 退出应用用 `ClamAwake quit`（会连同保活一起收掉）；
+- 你开的保活由你关：任务结束或用户说「可以了」→ `stop`（或 `quit`）；跑完（被自动停掉）也检查终态；
+- 收尾判据：`status` 的 `protecting=no` **且** `sleep_guard=off`，且 `vd-engine list` 里没有 `kya=yes` 的屏；**服务模式**另确认 `gate_lease=none`、`gate_pending=` 空、`gate_last_result=applied`（`gate_desired=no` 表示已清自动恢复授权）；
+- 保活在运行中手动 `stop`（电池档）：服务模式弹确认窗——点「允许」=关干净（`protecting=no`、`sleep_guard=off`、`gate_lease=none`），点取消/120 秒超时=关闭没有发生、保活继续（`protecting=yes`），想关再 `stop` 一次（重新两拍）；回退模式输密码=关干净，不允许=关闭没有发生；
+- 若任务期间发生自动停止（`protecting=no` 且 `last_auto_stop=battery|thermal|countdown`）：**服务模式已自动收干净**（`sleep_guard=off`、`gate_lease=none`、`gate_desired=no`；若 `sleep_guard=on` 说明 release 失败/对账待收，用菜单「恢复系统睡眠默认」或再 `stop`）；**回退模式**插电档已完整收尾，电池档要再读 `sleep_guard`——仍为 `on` 时不算干净，提醒用户点菜单「恢复系统睡眠默认」并输密码（或再 `stop` 一次走授权），直到 `sleep_guard=off`；残留态再 `stop` 只是撤闸，点不允许=闸仍在、保活仍是停的（不要报成「保活还在跑」）；
+- 退出应用用 `ClamAwake quit`：服务模式有闸时两拍 + 确认窗——允许=撤闸后退出（desired 置 false，下次启动不自动恢复）；取消/超时=**不退出**、保活与闸不变；无闸可退时直接 `bye` 并清 desired。回退模式沿用旧行为（撤闸取消也照退，残留留给菜单出口）；
 - 不要 `kill` 别的 vd-engine 进程——那可能是菜单栏应用或另一个工具建的屏。
 
 ### 错误处理约定
 
 - `start` 被预检拦下不是故障：`phase=stopped`、`last_auto_stop=battery|thermal`，`status` 退出码仍为 0；被拒会清两拍预告标记，条件恢复后重新 `start` 会先返回 `exit 5` 预告；照「接电/降温/关规则后再开」处理，不要反复重试 `start`。
 - 参数越界（`battery-stop` 不在 5–95、`countdown` 不在 1–1440 等）CLI 以退出码 2 拒绝；退出码 5 是授权预告，不是失败。
+- 退出码 5 后必须转达 `prompt_text` 并等用户准备好再重跑；第二拍 exit 0 只是受理/快照，按「授权两拍」轮询终态。用户取消/超时：`gate_last_result=cancelled|timeout`——开启类回滚、关闭类/`mode` 保持原状、服务模式 `quit` 不退出；报「用户取消/未操作，未改动」，不要报已生效。
+- 服务模式 hold/release 失败不回退弹密码窗：开启失败回滚保活、关闭失败保持原状、自动停止失败记 `auto-release-failed` 并重试 1 次、仍失败菜单显示残留警告（「恢复系统睡眠默认」或下次 stop 收）；下次操作入口探测到不可用会自动回退。`gate_last_result=failed` 时读 `error` 行与 `~/Library/Logs/ClamAwake/shell.log`（`gate-write`/`gate-lease-lost`/`auto-release-failed`）。
+- 服务失联回滚：`protecting=no`、`gate_lease=none`、`gate_last_result=failed`、`resumeKeepAliveOnLaunch=false`、`shell.log` 有 `gate-lease-lost action=rollback`；修好服务（菜单「修复掌闸服务（重新授权）…」）后重新 `start`（两拍）。
+- 服务不可用/不匹配：`gate_service=unavailable|mismatch` 时自动回退管理员密码路径，不持租约；`not_installed` 时菜单给安装入口；已持租约后失联按上一条回滚。
+- 确认窗在 App 后台没看到：提示用户看屏幕/菜单栏；不要反复重跑第二拍（标记已消费，会重新首拍）；`gate_pending=confirm` 可观测，超时后 `gate_last_result=timeout`。
+- 自动恢复没发生：看 `gate_desired`（`no`=上次已显式关闭/quit/自动停止/mode plugged，设计不自动恢复；`unknown`=desired 读不到，`resume-deferred` fail-closed）；本地 resume 键只是提示，伪造无效（`resume-denied`）。
 
 任何非 0 退出码，stderr 都带原因，多数场景带可执行恢复动作（例：`remove` 的完整销毁路径说明；`status` 对离线 id 的「读数不可信」提示；`mirror` 指明哪个 id 不在线）。恢复动作照跑即可；stdout 的 `check=` / `id=` / 读数行才是程序化分支的依据。
 
@@ -391,7 +458,7 @@ kill -TERM "$ENGINE_PID"
 
 核心是 macOS 的私有 `CGVirtualDisplay` 类族。这些类没有公开头文件，ClamAwake 用 `NSClassFromString` 取类、`objc_msgSend` 做消息派发，按每个方法的真实 ABI 强转函数指针来调用（Swift 无法给运行时注册的私有 ObjC 类写 extension）。私有类族没有 destroy API——虚拟屏的生命周期等于创建它的进程的生命周期，引擎用 `--hold` 前台常驻来持有屏幕。
 
-合盖侧配合 `caffeinate -d` 显示断言（完整配方见上文）。另外，若你的机型合盖后仍会入睡，需要系统级禁睡：`pmset` 的 `SleepDisabled` 项（需 sudo），工具不代用户设置。`vd-engine doctor` 会读这一项，未禁睡时给出确切命令（见[快速上手](#快速上手命令行)）。
+合盖侧配合 `caffeinate -d` 显示断言（完整配方见上文）。另外，若你的机型合盖后仍会入睡，需要系统级禁睡：`pmset` 的 `SleepDisabled` 项。应用形态下由 ClamAwake 代为设置：安装掌闸服务后经 root 服务写入（电池档开关/退出走确认窗），未安装或服务异常时回退系统管理员授权窗；纯命令行 `vd-engine` 配方仍需自己 `sudo`。`vd-engine doctor` 会读这一项，未禁睡时给出确切命令（见[快速上手](#快速上手命令行)）。
 
 ## 故障排查
 
@@ -435,7 +502,15 @@ tail -f ~/Library/Logs/ClamAwake/vd-engine.log
 
 ### 开了自动停止，到点/低电/过热后机器还在耗电？
 
-多半是电池档的残留闸：自动停止只停引擎/虚拟屏/断言（`status` 里 `protecting=no`），不会在无人值守时弹撤闸授权窗，`sleep_guard` 可能仍为 `on`。左键点菜单栏图标 →「恢复系统睡眠默认」并输入管理员密码（或下次手动关闭/退出时撤闸），再读 `pmset -g` 的 `SleepDisabled` 应为 0。注意电池档低电量停止不构成防过放保护。
+先看 `status` 的 `gate_service`：**服务模式（`ready`）**自动停止会自动撤闸（`sleep_guard=off`、`gate_lease=none`、`gate_desired=no`），若仍 `sleep_guard=on` 说明 release 失败/对账待收（`shell.log` 有 `auto-release-failed`、`gate.log` 有失败行），点菜单「恢复系统睡眠默认」或再 `stop` 一次即可。**回退模式（未安装/不可用/不匹配）**多半是电池档的残留闸：自动停止只停引擎/虚拟屏/断言（`protecting=no`），不会在无人值守时弹撤闸授权窗，`sleep_guard` 可能仍为 `on`——左键点菜单栏图标 →「恢复系统睡眠默认」并输入管理员密码（或下次手动关闭/退出时撤闸），再读 `pmset -g` 的 `SleepDisabled` 应为 0。注意电池档低电量停止不构成防过放保护。
+
+### 服务状态异常 / 自动恢复没生效？
+
+- `status` 的 `gate_service=not_installed`：未装服务或已卸载 → 电池档走管理员密码；菜单「掌闸服务」→「安装掌闸服务（一次授权，之后开关免密）…」。
+- `gate_service=unavailable`（有 pin 但服务不可达/被拒）：常见于换了构建/手工只拷 App 重签后 CDHash 不匹配、改了内容/Info.plist 未重签（SecCode 校验失败）、服务被 bootout、未钉客户端 → 回退管理员密码；看 `launchctl print system/com.clamawake.gate`、`/Library/Logs/ClamAwakeGate/gate.log`（`pin-invalid`/`self-check-failed`/`client-rejected`）；菜单「修复掌闸服务（重新授权）…」重钉（一次管理员授权）。入口探测对 `unavailable` 会短重试一次（总 ≤ ~1.15 秒）。
+- `gate_service=mismatch`：App 与 pin/daemon 协议版本不等 → 重装匹配版本（`install.sh` 或重跑安装）。
+- 自动恢复没生效：看 `status` 的 `gate_desired`——`no` 表示上次已显式关闭/quit/自动停止/`mode plugged`，或刚做完升级/安装而 root 未确认自动恢复（旧 0.3.11 首次升级、plugged、残留闸、App 未运行 → `resume_desired=0`，`install.sh` 已删本地 resume 键；需手动开启，服务模式重启不自动恢复）；`unknown` 表示 state 读不到（fail-closed，`shell.log` 有 `resume-deferred`）；`resume-denied reason=desired-false` 表示本地 resume 键被伪造/被清。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md) 的「掌闸服务运维与排障」。
+- 残留闸急救/卸载：`sh install.sh --uninstall` 或菜单卸载；手工急救命令见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md)。
 
 ### 为什么没有自动停止？
 
@@ -447,11 +522,11 @@ tail -f ~/Library/Logs/ClamAwake/vd-engine.log
 
 ## 文档
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 产品分工、两档与授权、残留态、控制通道、自动停止策略、与 LidKeep 的差异
-- [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) — 静态/构建/测试命令、CLI 契约、自动停止四格、读数位、不能声称的项
-- [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) — 构建链、版本同步与版本闸、ad-hoc 分发、`install.sh`、发版步骤、已知边界
-- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — 开发环境、测试钩子约定、版本 bump、历史坑索引
-- [SECURITY.md](SECURITY.md) — 权限模型、自动停止残留风险、漏洞报告
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 产品分工、掌闸 daemon/租约/协议/确认窗、两档与授权、desired 与自动恢复、自动停止双态、与 LidKeep 的差异
+- [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) — 静态/构建/单测/脚本/集成（服务 e2e 1–19）、CLI 契约、自动停止四格、实机验收 A–N、读数位、不能声称的项
+- [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md) — 构建链、版本/协议闸、runtime 签名与 CDHash、`install.sh`/菜单安装、卸载回滚、发版步骤与发布状态
+- [docs/MAINTENANCE.md](docs/MAINTENANCE.md) — 开发环境、测试钩子四条件门禁、掌闸服务运维与排障、版本 bump、历史坑索引
+- [SECURITY.md](SECURITY.md) — 权限模型双态、CDHash 锁定与 ad-hoc 残余风险、信任边界、测试门禁、漏洞报告
 - [HANDOFF.md](HANDOFF.md) — 项目长期上下文与逐版历史
 
 ## 致谢

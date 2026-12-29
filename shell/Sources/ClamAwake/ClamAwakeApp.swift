@@ -8,7 +8,8 @@
 // 右键单击 = 直接切换保活（隐藏快捷键，不进菜单）。
 //
 // 菜单结构：状态段（含电源护栏）→ 保活开关 → 档位（插电/电池）→ 开机自启 → 退出。
-// 状态持久化：保活开着时退出 app（例如合盖前误退），下次启动自动恢复保活（resumeKeepAliveOnLaunch）。
+// 状态持久化：保活开着时退出 app（例如合盖前误退），下次启动按恢复门判定是否恢复保活——
+// 服务模式以 daemon state.desired 为唯一授权（本地 resumeKeepAliveOnLaunch 只是提示）；回退模式沿用本地键。
 // 托盘图标四态：护栏警示 = exclamationmark.triangle（保活中+电池+插电档），保活中 = bolt.circle.fill（实心），
 // 启动中 = bolt.circle（空心），未保活 = zzz（一眼可辨状态）。
 
@@ -19,7 +20,7 @@ import IOKit.ps
 /// 保活档位：插电档=保活只靠虚拟屏+断言（零密码）；电池档=保活时加 pmset 禁睡（进入 running 补闸、
 /// 保活停/失败撤闸，各弹一次授权；闸已在=免弹）。电池合盖走硬件事件路径，断言与虚拟屏均挡不住
 /// （2026-11-21 实测），唯 pmset 全覆盖。
-enum KeepAliveMode: String {
+enum KeepAliveMode: String, Equatable {
     case plugged
     case battery
 }
@@ -79,11 +80,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// GateController 的宿主代理（StatusBarController 持有，避免 init 期自引用）。
+final class StatusBarGateHost: GateControllerHost {
+    weak var owner: StatusBarController?
+
+    var keepAliveMode: KeepAliveMode { owner?.gateKeepAliveMode ?? .battery }
+    var keepAliveOn: Bool { owner?.gateKeepAliveOn ?? false }
+    var isProtecting: Bool { owner?.gateIsProtecting ?? false }
+    var preflightOK: Bool { owner?.gatePreflightOK ?? true }
+    func applyGateMode(_ mode: KeepAliveMode) { owner?.gateApplyMode(mode) }
+    func finishStopForGate() { owner?.gateFinishStop() }
+    func terminateForGate() { owner?.gateTerminate() }
+    func postGateNotification(title: String, body: String) {
+        StatusBarController.postNotification(title: title, body: body)
+    }
+}
+
 /// 菜单栏图标与菜单的主人：负责左右键分流、菜单快照生成、图标随保活状态切换。
+/// 闸的写入/确认/回退/恢复门全部委托 GateController（gate）；本类只管保活状态机与菜单。
 final class StatusBarController: NSObject {
-    private let engine = EngineController.shared
+    private let engine: EngineController
     private let login = LoginItemManager()
-    private let sleepGuard = SleepGuardManager()
+    private let sleepGuard: SleepGuardManager
+    private let gateHost: StatusBarGateHost
+    let gate: GateController
     private var statusItem: NSStatusItem?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -100,11 +120,61 @@ final class StatusBarController: NSObject {
     private var skipNextReleaseOnInactive = false
     /// lastAutoStop 是预检拒开原因（非自动停止）——菜单据此显示「未开启」
     private var lastStopWasPreflight = false
+    /// 本次开启的来源（进入 running 补闸时用于确认窗/日志：menu/cli/resume）
+    private var pendingStartSource: GateSource = .menu
+    /// 本次开启的原始 CLI 请求串（toggle 时保留 toggle 供确认窗/日志 source 使用；评审 M-1）
+    private var pendingStartRequestText: String?
 
     /// 标记退出收尾开始。信号 handler 在停引擎之前调用（先于 phase 沿到达）；
     /// prepareForTermination 开头也调用（菜单 quit 无信号路径）。
     func beginTermination() {
         isTerminating = true
+    }
+
+    override init() {
+        let engine = EngineController.shared
+        let sleepGuard = SleepGuardManager()
+        let host = StatusBarGateHost()
+        self.engine = engine
+        self.sleepGuard = sleepGuard
+        self.gateHost = host
+        self.gate = GateController(host: host, fallback: sleepGuard)
+        super.init()
+        host.owner = self
+    }
+
+    /// 测试接缝：注入现成 GateController（菜单/状态单测不触发真实服务探测或确认窗）。
+    init(gate: GateController, sleepGuard: SleepGuardManager? = nil) {
+        let host = StatusBarGateHost()
+        self.engine = EngineController.shared
+        self.sleepGuard = sleepGuard ?? SleepGuardManager()
+        self.gateHost = host
+        self.gate = gate
+        super.init()
+        host.owner = self
+    }
+
+    // MARK: - 给 GateControllerHost 的转发入口
+
+    var gateKeepAliveMode: KeepAliveMode { keepAliveMode }
+    var gateKeepAliveOn: Bool { keepAliveOn }
+    var gateIsProtecting: Bool { engine.isProtecting }
+    var gatePreflightOK: Bool { preflightStopReason() == nil }
+
+    func gateApplyMode(_ mode: KeepAliveMode) {
+        keepAliveMode = mode
+        refreshIcon()
+    }
+
+    /// 闸侧流程落回关闭态：停引擎 + 清恢复键 + 图标；phase 沿不再重复撤闸。
+    func gateFinishStop() {
+        let wasActive = keepAliveOn
+        if wasActive { skipNextReleaseOnInactive = true }
+        finishStop()
+    }
+
+    func gateTerminate() {
+        RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
     }
 
     // MARK: - 电源状态（IOPS）：保活中 + 电池供电 + 插电档 = 插电档挡不住合盖，给护栏
@@ -138,7 +208,7 @@ final class StatusBarController: NSObject {
         // 闸的生灭跟着保活的 phase 变化沿走（0.3.6 语义，2026-11-22 goal-088256 恢复；0.3.7 档位重构
         // 把这条链当「闸常驻」的实现细节删掉了）：活侧沿 → running 补闸；关侧沿 → 停/失败撤闸。
         // 关侧沿兜底两路：引擎意外死、启动失败（启动失败时没拉过闸，撤 = 清历史残留）。
-        // 用户主动关走 stopKeepAlive 的原子序（先撤闸后停引擎），到这条沿时闸已撤=幂等空操作。
+        // 用户主动关走 GateController.requestStop（先撤闸后停引擎），到这条沿时闸已撤且 skip 标记跳过。
         // 只看变化沿，app 启动时的初始 .stopped 不触发（存量残留只走菜单出口，避免开机自动弹授权窗）。
         var lastPhase: EngineController.Phase = .stopped
         engine.$phase
@@ -170,7 +240,8 @@ final class StatusBarController: NSObject {
                     // 进入 running 才补闸：建屏失败不弹（开保活＝此时才真正兑现「合盖不睡」）
                     // 先核对当前仍在保护：若这条历史 .running 沿迟于自动停止到达（相位已是 stopped），不再补闸/开监控
                     if self.engine.isProtecting {
-                        self.pullGuardIfNeeded()
+                        self.gate.handleEnteredRunning(source: self.pendingStartSource,
+                                                      requestText: self.pendingStartRequestText)
                         self.startSafetyMonitoring()
                     }
                 } else if wasActive, nowInactive {
@@ -181,7 +252,7 @@ final class StatusBarController: NSObject {
                     if self.skipNextReleaseOnInactive {
                         self.skipNextReleaseOnInactive = false
                     } else if !isTerminating {
-                        self.releaseGuardIfNeeded()
+                        self.gate.handleEngineInactive()
                     }
                 }
             }
@@ -245,6 +316,7 @@ final class StatusBarController: NSObject {
     /// 也不用 popUpContextMenu（锚点是鼠标）：改用 popUp 指定按钮左边缘，菜单左缘与图标左缘对齐。
     private func showMenu() {
         guard let button = statusItem?.button else { return }
+        gate.refreshProbe()   // 菜单状态/文案按最近一次探测（服务就绪与否）
         let menu = buildMenu()
         // 显式指定外观：popUp 会继承状态栏按钮的 vibrancy（深色壁纸下菜单会跟着变暗），
         // 菜单应跟随系统外观（浅色模式=浅色菜单）。
@@ -271,21 +343,17 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func toggleKeepAlive() {
-        setKeepAlive(!keepAliveOn)
-    }
-
-    private func setKeepAlive(_ on: Bool) {
-        if on {
-            startKeepAlive()
+        if keepAliveOn {
+            gate.requestStop(source: .menu)
         } else {
-            stopKeepAlive()
+            startKeepAlive(source: .menu)
         }
         refreshIcon()
     }
 
     /// 开保活的唯一入口（菜单/右键/CLI/启动恢复共用）：只动引擎与持久化；
-    /// 闸由 phase 变化沿补（进入 running 时，见 install()），建屏失败就不弹授权。
-    private func startKeepAlive() {
+    /// 闸由 phase 变化沿补（进入 running 时由 GateController.handleEnteredRunning 判定与确认）。
+    private func startKeepAlive(source: GateSource, requestText: String? = nil) {
         // 已开/启动中 = 空操作（引擎 start 幂等；不跑预检、不清 lastAutoStop、不发通知）
         guard !keepAliveOn else { return }
         lastAutoStop = nil
@@ -304,63 +372,19 @@ final class StatusBarController: NSObject {
             Self.postNotification(title: "ClamAwake 未开启", body: lastAutoStopHuman ?? "")
             return
         }
+        pendingStartSource = source
+        pendingStartRequestText = requestText
+        skipNextReleaseOnInactive = false
+        gate.noteStartRequested()
         engine.start()
         UserDefaults.standard.set(true, forKey: "resumeKeepAliveOnLaunch")
     }
 
-    /// 关保活（原子）：电池档且闸在 = 先撤闸、后停引擎——撤闸被取消 → 整个关闭回滚
-    /// （保活照跑、图标仍是开启态、resume 键不动）；闸不在（插电档或闸已撤）= 直接停，无弹窗路径。
-    /// 撤闸弹窗期间引擎还在跑，图标保持开启态；授权落定（whenDone）才决定是否真的关。
-    /// 其余两路（引擎意外死/启动失败）不在这里：引擎已死无法回滚，由 phase 变化沿兜底。
-    private func stopKeepAlive() {
-        sleepGuard.refresh()
-        // isApplying 也算「闸在途」：写入飞行中（如刚开就关）排进 pendingTarget 接续链——
-        // 否则刷新读数还是旧值（未落闸）时直接停引擎，写入完成后闸落下，就是半关闭态。
-        guard keepAliveMode == .battery, sleepGuard.isEnabled || sleepGuard.isApplying else {
-            finishStop()
-            return
-        }
-        sleepGuard.setEnabled(false, whenDone: { [weak self] in
-            guard let self else { return }
-            self.sleepGuard.refresh()
-            // 用户取消 / 撤销失败：闸还在 → 关闭整体未发生，什么都不做
-            guard !self.sleepGuard.isEnabled else { return }
-            self.finishStop()
-        })
-    }
-
-    /// 落回关闭态的唯一动作：停引擎 + 清恢复键 + 图标落回关闭态。
-    /// 两个调用者：stopKeepAlive 撤闸成立后的关闭、pullGuardIfNeeded 补闸被拒后的开启回滚。
-    /// 到达这里时闸一定不在（撤闸已成立 / 本次没拉上）——停引擎后 phase 沿上的撤闸是幂等空操作。
+    /// 落回关闭态的唯一动作：停引擎 + 清恢复键 + 图标落回关闭态（闸侧已由 GateController 处理）。
     private func finishStop() {
         engine.stop()
         UserDefaults.standard.set(false, forKey: "resumeKeepAliveOnLaunch")
         refreshIcon()
-    }
-
-    /// 电池档完整性：保活承诺「合盖必不睡」，闸缺失时兑现不了——补拉（弹一次授权；闸已在=免弹）
-    /// 开启原子化（对称 stopKeepAlive 的关闭原子化）：补闸被拒 / pmset 写入失败 → 整个开启回滚，
-    /// 不留「图标亮着、合盖却会睡」的半开启态。允许（闸已落）→ 保活继续，无事发生。
-    private func pullGuardIfNeeded() {
-        guard keepAliveMode == .battery else { return }
-        sleepGuard.refresh()
-        guard !sleepGuard.isEnabled else { return }
-        sleepGuard.setEnabled(true, whenDone: { [weak self] in
-            guard let self else { return }
-            self.sleepGuard.refresh()
-            // 闸已落 = 开启成立，什么都不做；闸没落（用户不允许 / 写入失败）= 回滚整个开启
-            guard !self.sleepGuard.isEnabled else { return }
-            // 授权飞行期间用户切到了插电档：该档不依赖闸，回滚会误杀刚切过去的保活——不滚
-            guard self.keepAliveMode == .battery else { return }
-            self.finishStop()
-        })
-    }
-
-    private func releaseGuardIfNeeded() {
-        sleepGuard.refresh()
-        if sleepGuard.isEnabled {
-            sleepGuard.setEnabled(false)
-        }
     }
 
     // MARK: - 自动停止（电量阈值 / 热压力 / 倒计时）
@@ -434,11 +458,12 @@ final class StatusBarController: NSObject {
         lastStopWasPreflight = false
         stopSafetyMonitoring()
         ShellEventLog.append("auto-stop reason=\(reason.rawValue) \(Self.autoStopDetail(reason: reason, sample: sample, rules: rules))")
-        // 先停引擎、清恢复键：虚拟屏消失、caffeinate 退出。
-        // 电池档的禁睡闸不在这里弹授权窗（无人值守时窗无人应答）：phase 沿的撤闸被跳过，
-        // 闸保留为残留，菜单既有「恢复系统睡眠默认」出口/下次手动停止再收——文档如实写明此边界。
+        // 自动停止不弹确认窗：服务模式由 GateController 直接 release（即使未持租约也确保闸 off/清 desired）；
+        // 回退模式保留 0.3.11 边界（不调用 release，闸残留由菜单出口/下次关闭收）。
+        gate.cancelForStateChange()
         skipNextReleaseOnInactive = true
         finishStop()
+        gate.performAutoStopRelease(reason: reason.rawValue)
         Self.postNotification(title: "ClamAwake 已自动停止", body: lastAutoStopHuman ?? "")
     }
 
@@ -482,79 +507,71 @@ final class StatusBarController: NSObject {
         }
     }
 
-    /// 启动恢复（resumeKeepAliveOnLaunch）：走与手动开保活同一条路径（同一状态机、同一持久化、同一补闸链）。
+    /// 启动恢复门（§4.2）：服务模式唯一授权=daemon state.desired（现读）；本地键只是提示。
+    /// 回退模式沿用 0.3.11 本地键；desired=false 且 battery → 清键不启动；desired 未知 → fail-closed。
     /// 建屏是瞬态动作，失败重试 2 次——只重试引擎启动，不重试授权窗（用户取消就不反复弹）。
     func resumeKeepAliveIfNeeded() {
-        guard UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch") else { return }
-        startKeepAlive()
-        refreshIcon()
-        scheduleResumeRetry(remaining: 2)
+        attemptResumeStart(remainingRetries: 2)
     }
 
-    private func scheduleResumeRetry(remaining: Int) {
-        guard remaining > 0 else { return }
+    /// 启动恢复的每次尝试（首次与重试共用；评审 C-2）：必须重新 evaluateResume（现读 daemon desired 与
+    /// 当前 mode），不得沿用旧决策直接 start；票据绑定本次评估，handleEnteredRunning(.resume) 消费一次。
+    func attemptResumeStart(remainingRetries: Int) {
+        let local = UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch")
+        guard local else { return }
+        let preflightOK = preflightStopReason() == nil
+        let evaluated = gate.evaluateResume(localResumeKey: local, preflightOK: preflightOK)
+        switch evaluated.decision {
+        case .noOp:
+            return
+        case .fallback:
+            startKeepAlive(source: .resume)
+            refreshIcon()
+            scheduleResumeRetry(remainingRetries: remainingRetries)
+        case .allowBattery, .allowPlugged:
+            gate.logEvent("resume-allowed")
+            startKeepAlive(source: .resume)
+            refreshIcon()
+            scheduleResumeRetry(remainingRetries: remainingRetries)
+        case .denyClear:
+            UserDefaults.standard.set(false, forKey: "resumeKeepAliveOnLaunch")
+            gate.logEvent("resume-denied reason=desired-false")
+            refreshIcon()
+        case .defer:
+            if evaluated.desired == nil {
+                gate.logEvent("resume-deferred reason=desired-unknown")
+            } else {
+                gate.logEvent("resume-deferred reason=preflight")
+            }
+            // 预检/desired 暂不可判：保留键，按剩余次数稍后再评估（每次仍重读 desired 与 mode）
+            scheduleResumeRetry(remainingRetries: remainingRetries)
+        }
+    }
+
+    private func scheduleResumeRetry(remainingRetries: Int) {
+        guard remainingRetries > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             guard let self else { return }
             guard case .failed = self.engine.phase else { return }
-            self.startKeepAlive()
-            self.scheduleResumeRetry(remaining: remaining - 1)
+            // 评审 C-2：重试前重新 evaluateResume（重读 desired 与 mode），不直接 startKeepAlive(.resume)
+            self.attemptResumeStart(remainingRetries: remainingRetries - 1)
         }
     }
 
     /// 退出前收尾：停引擎 + 撤闸（若在），授权结果落定后回调（quit 路径用它挂起退出）。
+    /// 服务模式 release 失败/超时 invalidate 后仍回话退出；回退模式保持「取消也照退」（0.3.11）。
     func prepareForTermination(_ completion: @escaping () -> Void) {
         beginTermination()
         engine.stop()
-        if sleepGuard.isApplying {
-            // 有写入在飞（刚开保活弹的授权窗）：等它落定再按结果撤——授权成立就撤，用户取消则本就无闸
-            sleepGuard.setEnabled(false, whenDone: completion)
-            return
-        }
-        sleepGuard.refresh()
-        guard sleepGuard.isEnabled else {
-            completion()
-            return
-        }
-        sleepGuard.setEnabled(false, whenDone: completion)
+        gate.prepareForTermination(completion)
     }
 
     // MARK: - 命令行控制（CFMessagePort 回调，主线程）
 
-    /// 两拍授权预告（goal-1e0095，CLI 专用）：这条命令会不会弹管理员授权窗？
-    /// 会 → 第一拍只回预告、不执行（写标记）；5 分钟内重跑同一条命令（第二拍）才放行原逻辑去弹窗。
-    /// 免弹路径（闸已是目标值）不在两拍内：直接照常执行。
+    /// 两拍首拍判定（CLI 专用）：会改闸且需要用户在场 → 第一拍只回预告、不执行（写标记）；
+    /// 5 分钟内重跑同一条命令（第二拍）才消费标记并放行原逻辑。判定与文案统一在 GatePolicy。
     private func authPreviewReply(for request: String) -> String? {
-        guard let prompt = guardPrompt(for: request) else { return nil }
-        if ControlAuth.announced(for: request) {
-            ControlAuth.consume()
-            return nil
-        }
-        ControlAuth.announce(for: request)
-        return ControlAuth.preview(prompt: prompt)
-    }
-
-    /// 「这条命令将弹授权窗」的判定——与实际弹窗条件对齐：只有电池档需要系统级禁睡；
-    /// 闸已是目标值 = 免弹（setEnabled 的 no-op 分支），不进两拍。
-    private func guardPrompt(for request: String) -> String? {
-        let wantsStart: Bool
-        switch request {
-        case "start": wantsStart = true
-        case "stop": wantsStart = false
-        case "toggle": wantsStart = !keepAliveOn
-        default: return nil
-        }
-        guard keepAliveMode == .battery else { return nil }
-        sleepGuard.refresh()
-        if wantsStart {
-            // 已开/启动中 = 空操作（引擎 start 幂等，无 phase 沿就不补闸）
-            guard !keepAliveOn, !sleepGuard.isEnabled else { return nil }
-            // 预检会拒开（电量/热压力已越线）：不会弹窗，别进两拍
-            guard preflightStopReason() == nil else { return nil }
-            return "即将弹出管理员授权窗：请先告知用户「输密码以允许合盖不睡眠」，用户准备好后重新执行本命令"
-        }
-        // 关：闸在（或写入在途）才要授权撤闸；闸不在 = 直接停，无弹窗
-        guard sleepGuard.isEnabled || sleepGuard.isApplying else { return nil }
-        return "即将弹出管理员授权窗：请先告知用户「输密码以恢复系统默认睡眠」，用户准备好后重新执行本命令"
+        gate.authPreviewReply(for: request)
     }
 
     /// 命令行命令 → 与菜单/右键完全相同的功能路径（返回状态文本）
@@ -564,13 +581,23 @@ final class StatusBarController: NSObject {
         case "status":
             return statusReport()
         case "start":
-            setKeepAlive(true)
+            startKeepAlive(source: .cli)
+            refreshIcon()
+            waitForGateProgress()
             return statusReport()
         case "stop":
-            setKeepAlive(false)
+            gate.requestStop(source: .cli)
+            refreshIcon()
             return statusReport()
         case "toggle":
-            setKeepAlive(!keepAliveOn)
+            // 评审 M-1：toggle 的真实 CLI 路径保留 requestText="toggle" 到确认窗文案与 gate-confirm source
+            if keepAliveOn {
+                gate.requestStop(source: .cli, requestText: "toggle")
+            } else {
+                startKeepAlive(source: .cli, requestText: "toggle")
+                waitForGateProgress()
+            }
+            refreshIcon()
             return statusReport()
         case "login on":
             login.enable()
@@ -579,10 +606,12 @@ final class StatusBarController: NSObject {
             login.disable()
             return statusReport()
         case "mode plugged":
-            setKeepAliveMode(.plugged)
+            gate.requestMode(.plugged, source: .cli)
+            refreshIcon()
             return statusReport()
         case "mode battery":
-            setKeepAliveMode(.battery)
+            gate.requestMode(.battery, source: .cli)
+            refreshIcon()
             return statusReport()
         case "battery-stop on", "battery-stop off":
             var rules = stopRules
@@ -617,20 +646,42 @@ final class StatusBarController: NSObject {
             applyStopRules(rules)
             return statusReport()
         case "quit":
-            // terminate 必须排在 run loop 上，不能排主队列：AppKit 对 .terminateLater 会在「主队列
-            // 排水」内部再套一层事件循环等回话，而排水不可重入——排在主队列的 reply 永远排不上水，
-            // quit 自死锁（0.3.8/0.3.9 的 quit 不退 + SIGTERM 被忽略同根；最小复现实证）。
-            // run loop block 由嵌套循环正常服务，回话（主队列 block）在等待期内照常排水。
-            RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
-            return "bye"
+            // 服务模式需撤闸：弹确认窗并立即返回状态快照（不退出）；允许后由 GateController 触发终止。
+            // 回退模式/无闸可退：走终止链（terminate 必须排 run loop，不能排主队列——见 0.3.8/0.3.9 死锁实证）。
+            if gate.requestQuit(source: .cli) {
+                RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
+                return "bye"
+            }
+            return statusReport()
         default:
             return "error=未知命令 \(request)"
         }
     }
 
+    /// CLI 第二拍（start / toggle→开）在电池档：最多等 2s 让引擎进入 running 并把确认/授权窗状态挂上，
+    /// 使返回的快照带 gate_pending=confirm/apply；**不等待用户点击**（第二拍立即快照、轮询判读语义不变）。
+    private func waitForGateProgress(timeout: TimeInterval = 2.0) {
+        guard keepAliveMode == .battery else { return }
+        let deadline = Date().addingTimeInterval(timeout)
+        var runningSince: Date?
+        while Date() < deadline {
+            if gate.pendingLabel != "" { break }
+            switch engine.phase {
+            case .starting:
+                runningSince = nil
+            case .running:
+                if runningSince == nil { runningSince = Date() }
+                if Date().timeIntervalSince(runningSince!) > 0.4 { return }
+            case .stopped, .failed:
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+    }
+
     /// 机器可读状态（CLI status / start --wait 消费）
     private func statusReport() -> String {
-        sleepGuard.refresh()   // pmset 读数实时
+        gate.refreshStatus()   // 服务探测 + 实际闸读数 + daemon desired（只读）
         login.syncStatus()
         var lines: [String] = []
         switch engine.phase {
@@ -650,7 +701,7 @@ final class StatusBarController: NSObject {
         }
         lines.append("protecting=\(engine.isProtecting ? "yes" : "no")")
         lines.append("login=\(login.isEnabled ? "on" : "off")")
-        lines.append("sleep_guard=\(sleepGuard.isEnabled ? "on" : "off")")
+        lines.append("sleep_guard=\(gate.actualGate ? "on" : "off")")
         lines.append("mode=\(keepAliveMode.rawValue)")
         lines.append("power=\(Self.onBattery ? "battery" : "ac")")
         let rules = stopRules
@@ -664,6 +715,12 @@ final class StatusBarController: NSObject {
             lines.append("countdown_remaining=")
         }
         lines.append("last_auto_stop=\(lastAutoStop?.rawValue ?? "")")
+        // 0.4.0 追加 5 行（旧字段与顺序不变）
+        lines.append("gate_service=\(gate.serviceState.rawValue)")
+        lines.append("gate_lease=\(gate.leaseHeld ? "held" : "none")")
+        lines.append("gate_pending=\(gate.pendingLabel)")
+        lines.append("gate_last_result=\(gate.lastResultLabel)")
+        lines.append("gate_desired=\(gate.desiredLabel)")
         return lines.joined(separator: "\n")
     }
 
@@ -673,7 +730,7 @@ final class StatusBarController: NSObject {
     func buildMenuForTesting() -> NSMenu { buildMenu() }
 
     private func buildMenu() -> NSMenu {
-        sleepGuard.refresh()          // pmset 读数实时刷新（不碰 lastError）
+        gate.refreshActualGate()      // 实际闸读数实时刷新（不碰 lastError）
         login.syncStatus()            // 系统设置里改过登录项也能反映出来
         let currentRules = stopRules
 
@@ -685,7 +742,7 @@ final class StatusBarController: NSObject {
             menu.addItem(caption(message))
         }
         if let message = login.lastError { menu.addItem(caption(message)) }
-        if let message = sleepGuard.lastError { menu.addItem(caption(message)) }
+        if let message = gate.lastError ?? sleepGuard.lastError { menu.addItem(caption(message)) }
         if let reason = lastAutoStop {
             let human = lastAutoStopHuman ?? reason.rawValue
             menu.addItem(caption(lastStopWasPreflight ? "上次未开启：\(human)" : "上次自动停止：\(human)"))
@@ -694,16 +751,16 @@ final class StatusBarController: NSObject {
             let remain = max(0, Int(deadline - ProcessInfo.processInfo.systemUptime))
             menu.addItem(caption("倒计时剩余：\(remain / 60) 分 \(remain % 60) 秒"))
         }
-        if sleepGuard.isEnabled {
+        if gate.actualGate {
             menu.addItem(caption("系统级禁睡：开"))
             // 两种异常残留给恢复出口：插电档本不该有闸；保活没在跑时闸该随保活已经撤掉
             if keepAliveMode == .plugged || !keepAliveOn {
                 menu.addItem(caption("⚠ 系统级禁睡仍开着（合盖不睡但屏幕会亮着）"))
                 let restore = NSMenuItem(title: "恢复系统睡眠默认", action: #selector(disableSleepGuard), keyEquivalent: "")
                 restore.target = self
-                restore.isEnabled = !sleepGuard.isApplying
+                restore.isEnabled = !gate.isApplying
                 menu.addItem(restore)
-                if sleepGuard.isApplying { menu.addItem(caption("等待管理员确认…")) }
+                if gate.isApplying { menu.addItem(caption("等待管理员确认…")) }
             }
         }
         if guardTripped {
@@ -718,7 +775,8 @@ final class StatusBarController: NSObject {
                               action: #selector(toggleKeepAlive), keyEquivalent: "")
         keep.target = self
         menu.addItem(keep)
-        let batteryItem = NSMenuItem(title: "任何情况都不睡（开关时需授权）",
+        let batteryTitle = gate.serviceState == .ready ? "任何情况都不睡（开关免密）" : "任何情况都不睡（开关时需授权）"
+        let batteryItem = NSMenuItem(title: batteryTitle,
                                      action: #selector(chooseBatteryMode), keyEquivalent: "")
         batteryItem.target = self
         batteryItem.indentationLevel = 1
@@ -747,12 +805,13 @@ final class StatusBarController: NSObject {
             menu.addItem(approval)
         }
 
+        menu.addItem(buildGateServiceRoot())
         menu.addItem(.separator())
 
         let quit = NSMenuItem(title: "退出 ClamAwake", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-        menu.addItem(caption("ClamAwake v0.3.11"))
+        menu.addItem(caption("ClamAwake v0.4.0"))
         return menu
     }
 
@@ -795,24 +854,50 @@ final class StatusBarController: NSObject {
         }
     }
 
-    /// 切换档位（菜单/CLI 同路径）。闸跟着保活走（0.3.6 语义恢复）：
-    /// 切电池档且保活开着 → 补闸（弹一次授权；闸已在则免弹）；切插电档 → 撤闸（弹一次授权；闸已撤则免弹）。
-    /// 切电池档而保活关着 → 不弹：闸的存在服务保活承诺，开保活时由 phase 变化沿补。
-    private func setKeepAliveMode(_ mode: KeepAliveMode) {
-        keepAliveMode = mode
-        sleepGuard.refresh()
-        if mode == .battery {
-            if engine.isProtecting && !sleepGuard.isEnabled {
-                sleepGuard.setEnabled(true)
-            }
-        } else if sleepGuard.isEnabled {
-            sleepGuard.setEnabled(false)
-        }
+    /// 切换档位（菜单路径）：确认/撤闸/补闸与失败回退全部由 GateController 处理；
+    /// 成功才写 mode（mode 取消/失败 = 整个换档不生效，修掉 0.3.11 的半状态）。
+    @objc private func choosePluggedMode() {
+        gate.requestMode(.plugged, source: .menu)
+        refreshIcon()
     }
 
-    @objc private func choosePluggedMode() { setKeepAliveMode(.plugged) }
+    @objc private func chooseBatteryMode() {
+        gate.requestMode(.battery, source: .menu)
+        refreshIcon()
+    }
 
-    @objc private func chooseBatteryMode() { setKeepAliveMode(.battery) }
+    // MARK: - 掌闸服务子菜单（状态 + 安装/修复/卸载）
+
+    private func buildGateServiceRoot() -> NSMenuItem {
+        let root = NSMenuItem(title: "掌闸服务", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        switch gate.serviceState {
+        case .ready:
+            sub.addItem(caption("掌闸服务：就绪（开关免密）"))
+            addGateServiceAction(to: sub, title: "修复掌闸服务（重新授权）…", action: #selector(repairGateService))
+            addGateServiceAction(to: sub, title: "卸载掌闸服务（恢复密码授权）…", action: #selector(uninstallGateService))
+        case .notInstalled:
+            sub.addItem(caption("当前：管理员密码授权（未安装掌闸服务）"))
+            addGateServiceAction(to: sub, title: "安装掌闸服务（一次授权，之后开关免密）…", action: #selector(installGateService))
+        case .unavailable:
+            sub.addItem(caption("掌闸服务异常（回退管理员密码）；建议重新安装/修复…"))
+            addGateServiceAction(to: sub, title: "修复掌闸服务（重新授权）…", action: #selector(repairGateService))
+            addGateServiceAction(to: sub, title: "卸载掌闸服务（恢复密码授权）…", action: #selector(uninstallGateService))
+        case .mismatch:
+            sub.addItem(caption("掌闸服务版本不匹配（回退管理员密码）；请修复/重装…"))
+            addGateServiceAction(to: sub, title: "修复掌闸服务（重新授权）…", action: #selector(repairGateService))
+            addGateServiceAction(to: sub, title: "卸载掌闸服务（恢复密码授权）…", action: #selector(uninstallGateService))
+        }
+        root.submenu = sub
+        return root
+    }
+
+    private func addGateServiceAction(to menu: NSMenu, title: String, action: Selector) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+    }
 
     // MARK: - 自动停止子菜单（每次打开现算快照）
 
@@ -899,7 +984,8 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func switchToBatteryMode() {
-        setKeepAliveMode(.battery)
+        gate.requestMode(.battery, source: .menu)
+        refreshIcon()
     }
 
     @objc private func openLoginItemsSettings() {
@@ -908,7 +994,21 @@ final class StatusBarController: NSObject {
 
     /// 残留出口：单独关闭系统级防睡（插电档而闸仍开、或保活已停而闸仍开时出现在菜单里——撤闸被取消/异常遗留）
     @objc private func disableSleepGuard() {
-        sleepGuard.setEnabled(false)
+        gate.clearResidualGate(source: .menu)
+    }
+
+    // MARK: - 掌闸服务菜单动作（菜单点击即用户在场：直接管理员授权，不走两拍/确认窗）
+
+    @objc private func installGateService() {
+        gate.installService(repair: false)
+    }
+
+    @objc private func repairGateService() {
+        gate.installService(repair: true)
+    }
+
+    @objc private func uninstallGateService() {
+        gate.uninstallService()
     }
 
     @objc private func quitApp() {

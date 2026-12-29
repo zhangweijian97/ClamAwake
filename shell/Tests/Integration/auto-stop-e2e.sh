@@ -1,8 +1,11 @@
 #!/bin/bash
 # ClamAwake 自动停止集成测试（真进程 + 环境变量注入读数 + 独立 bundle id/控制端口/假闸）
 # 用法：shell/Tests/Integration/auto-stop-e2e.sh   （先 scripts/build-app.sh）
-# 前提：系统 SleepDisabled=0（测试不碰 pmset 闸）。测试用独立 bundle id + 独立控制端口 + 假闸，
-#       可与正在运行的生产 ClamAwake 并存，不会给它发命令（测试前后核对生产 pid 不变）。
+# 前提：不依赖真实 pmset 闸读数（launch_app 默认 CLAMAWAKE_TEST_SLEEP_GUARD=off；生产 SleepDisabled=1 时也可跑）。
+#       测试用独立 bundle id + 独立控制端口 + 假闸，可与正在运行的生产 ClamAwake 并存，
+#       不会给生产发命令（测试前后核对真实 pmset 不变、生产 pid 不变）。
+#       引擎用假引擎 stub（CLAMAWAKE_TEST_ENGINE_PATH + CLAMAWAKE_TEST_ENGINE_FAKE_RUNNING=1）：
+#       不启动真实 vd-engine、不创建虚拟屏、不查 CoreGraphics；真实引擎/建屏由 §9.6 实机验收覆盖。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -12,11 +15,41 @@ DOMAIN="com.clamawake.app.e2e"
 PORT="com.clamawake.app.e2e.control"
 export CLAMAWAKE_TEST_PORT="$PORT"
 
-if pmset -g | grep -iE '^[[:space:]]*SleepDisabled[[:space:]]+1' >/dev/null 2>&1; then
-  echo "ABORT: 系统 SleepDisabled=1（真实禁睡闸在），测试的 plugged 档切换可能触发撤闸弹窗；先恢复再跑"
-  exit 9
-fi
 [ -d "$SRC_APP" ] || { echo "ABORT: 缺少 dist/ClamAwake.app，先跑 scripts/build-app.sh"; exit 1; }
+
+# 单实例锁（e2e 与 auto-stop 共用）：并发实例会互踩固定 defaults 域 / 全局 pkill / 生产快照
+LOCK_DIR="/tmp/clamawake-gate-e2e.lock"
+acquire_lock() {
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo "$$" > "$LOCK_DIR/pid"
+        return 0
+    fi
+    local holder=""
+    [ -f "$LOCK_DIR/pid" ] && holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -z "$holder" ]; then
+        sleep 0.2
+        holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    fi
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+        echo "ABORT: 另有 e2e 运行中（pid ${holder}，锁 ${LOCK_DIR}），勿并发；确认无进程后可手动 rmdir ${LOCK_DIR}" >&2
+        return 1
+    fi
+    # 陈旧锁：持有进程已不在 → 清理后重试一次
+    echo "注：清理陈旧锁 ${LOCK_DIR}（pid=${holder:-unknown} 已不在）" >&2
+    rm -rf "$LOCK_DIR"
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo "$$" > "$LOCK_DIR/pid"
+        return 0
+    fi
+    echo "ABORT: 另有 e2e 运行中（无法获取锁 ${LOCK_DIR}），勿并发" >&2
+    return 1
+}
+release_lock() {
+    local holder=""
+    [ -f "$LOCK_DIR/pid" ] && holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ "$holder" = "$$" ] || [ -z "$holder" ]; then rm -rf "$LOCK_DIR"; fi
+}
+acquire_lock || exit 1
 
 TMP="$(mktemp -d /tmp/clamawake-e2e.XXXXXX)"
 APP="$TMP/ClamAwakeE2E.app"
@@ -24,6 +57,9 @@ APPBIN="$APP/Contents/MacOS/ClamAwake"
 PROBE="$TMP/probe"
 LOG_DIR="$TMP/logs"
 mkdir -p "$LOG_DIR"
+FAKE_ENGINE="$TMP/fake-engine"
+cp "$HERE/GateTestSupport/fake-engine.sh" "$FAKE_ENGINE"
+chmod 755 "$FAKE_ENGINE"
 PASS=0
 FAIL=0
 APP_PID=""
@@ -35,6 +71,7 @@ cleanup() {
   stop_test_app >/dev/null 2>&1 || true
   defaults delete "$DOMAIN" >/dev/null 2>&1 || true
   rm -rf "$TMP"
+  release_lock
 }
 trap cleanup EXIT
 
@@ -62,18 +99,23 @@ send_confirmed() {
 
 stop_test_app() {
   if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
-    send "quit" >/dev/null 2>&1 || true
+    # quit 走两拍（服务模式/回退模式下会改闸）：首拍只回预告时重发一次第二拍
+    local quit_reply
+    quit_reply="$(send "quit")"
+    if printf '%s' "$quit_reply" | grep -q '^needs_user_auth=yes'; then send "quit" >/dev/null 2>&1 || true; fi
     for _ in $(seq 1 20); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.2; done
     if kill -0 "$APP_PID" 2>/dev/null; then kill -9 "$APP_PID" 2>/dev/null || true; fi
   fi
   APP_PID=""
-  pkill -f "$APP/Contents/Resources/vd-engine" 2>/dev/null || true
+  pkill -f "$FAKE_ENGINE" 2>/dev/null || true
   sleep 0.3
 }
 
 launch_app() {
-  # launch_app <thermal> <on_battery> <percent> [fake_gate:on|off|""] [resume:0|1]
-  local thermal="$1" onbatt="$2" pct="$3" gate="${4:-}" resume="${5:-0}"
+  # launch_app <thermal> <on_battery> <percent> [fake_gate:on|off] [resume:0|1]
+  # 默认假闸 off（不再读真实 pmset；生产 SleepDisabled=1 时也可跑）
+  local thermal="$1" onbatt="$2" pct="$3" gate="${4:-off}" resume="${5:-0}"
+  [ -n "$gate" ] || gate="off"
   stop_test_app
   if [ "$resume" = "1" ]; then
     defaults write "$DOMAIN" resumeKeepAliveOnLaunch -bool true
@@ -83,6 +125,7 @@ launch_app() {
   CLAMAWAKE_TEST_THERMAL="$thermal" CLAMAWAKE_TEST_ON_BATTERY="$onbatt" \
     CLAMAWAKE_TEST_BATTERY_PERCENT="$pct" CLAMAWAKE_TEST_SLEEP_GUARD="$gate" \
     CLAMAWAKE_TEST_LOG_DIR="$LOG_DIR" \
+    CLAMAWAKE_TEST_ENGINE_PATH="$FAKE_ENGINE" CLAMAWAKE_TEST_ENGINE_FAKE_RUNNING=1 \
     "$APPBIN" >"$TMP/app.out" 2>"$TMP/app.err" &
   APP_PID=$!
   for _ in $(seq 1 60); do
@@ -168,7 +211,7 @@ assert_contains "$S" "protecting=no" "倒计时到期后 protecting=no"
 assert_contains "$S" "last_auto_stop=countdown" "last_auto_stop=countdown"
 assert_contains "$S" "countdown_remaining=" "停止后 countdown_remaining 清空"
 sleep 1
-if pgrep -f "$APP/Contents/Resources/vd-engine" >/dev/null 2>&1; then fail "自动停止后引擎进程仍在"; else ok "自动停止后引擎进程已退出"; fi
+if pgrep -f "$FAKE_ENGINE" >/dev/null 2>&1; then fail "自动停止后引擎进程仍在"; else ok "自动停止后引擎进程已退出"; fi
 if grep -q 'auto-stop reason=countdown' "$LOG_DIR/shell.log" 2>/dev/null; then ok "shell.log 有 countdown 事件"; else fail "shell.log 缺 countdown 事件"; fi
 
 S="$(send start)"; sleep 1
@@ -190,7 +233,7 @@ assert_contains "$S" "last_auto_stop=battery" "运行中触发：电池 25% ≤ 
 assert_contains "$S" "protecting=no" "电池触发后 protecting=no"
 if grep -q 'auto-stop reason=battery battery_percent=25 threshold=30' "$LOG_DIR/shell.log" 2>/dev/null; then ok "shell.log 有 battery 事件与读数"; else fail "shell.log 缺 battery 事件或读数"; fi
 sleep 0.5
-if pgrep -f "$APP/Contents/Resources/vd-engine" >/dev/null 2>&1; then fail "电池触发后引擎进程仍在"; else ok "电池触发后引擎进程已退出"; fi
+if pgrep -f "$FAKE_ENGINE" >/dev/null 2>&1; then fail "电池触发后引擎进程仍在"; else ok "电池触发后引擎进程已退出"; fi
 
 send start >/dev/null
 S="$(send status)"
@@ -214,7 +257,7 @@ assert_contains "$S" "protecting=no" "热压力 serious 时开启被预检拦下
 assert_contains "$S" "last_auto_stop=thermal" "预检拒开：last_auto_stop=thermal"
 if grep -q 'start-blocked reason=thermal thermal=serious' "$LOG_DIR/shell.log" 2>/dev/null; then ok "shell.log 有 start-blocked reason=thermal 事件"; else fail "shell.log 缺 start-blocked thermal 事件"; fi
 sleep 0.5
-if pgrep -f "$APP/Contents/Resources/vd-engine" >/dev/null 2>&1; then fail "预检拒开后不应有引擎进程"; else ok "预检拒开后无引擎进程"; fi
+if pgrep -f "$FAKE_ENGINE" >/dev/null 2>&1; then fail "预检拒开后不应有引擎进程"; else ok "预检拒开后无引擎进程"; fi
 
 S="$(send 'thermal-stop off')"; assert_contains "$S" "thermal_stop=off" "关闭过热停止"
 send start >/dev/null
@@ -254,7 +297,7 @@ assert_contains "$S" "last_auto_stop=battery" "假闸电池档：运行中触发
 assert_contains "$S" "sleep_guard=on" "电池档自动停止不自动撤闸（sleep_guard 仍 on）"
 if grep -q 'auto-stop reason=battery battery_percent=25 threshold=30' "$LOG_DIR/shell.log" 2>/dev/null; then ok "shell.log 有 battery 事件"; else fail "shell.log 缺 battery 事件"; fi
 sleep 0.5
-if pgrep -f "$APP/Contents/Resources/vd-engine" >/dev/null 2>&1; then fail "自动停止后引擎进程仍在"; else ok "自动停止后引擎进程已退出"; fi
+if pgrep -f "$FAKE_ENGINE" >/dev/null 2>&1; then fail "自动停止后引擎进程仍在"; else ok "自动停止后引擎进程已退出"; fi
 # 手动 stop：撤残留闸（电池档走两拍；假闸下第二拍执行）
 S="$(send_confirmed stop)"
 assert_contains "$S" "sleep_guard=off" "手动 stop 撤除残留闸（假闸 off）"
@@ -288,7 +331,7 @@ assert_contains "$OUT" "needs_user_auth=yes" "条件恢复后输出授权预告�
 defaults delete "$DOMAIN" authAnnouncedAt 2>/dev/null || true
 defaults delete "$DOMAIN" authAnnouncedAction 2>/dev/null || true
 sleep 0.3
-if pgrep -f "$APP/Contents/Resources/vd-engine" >/dev/null 2>&1; then fail "预告/预检路径不应起引擎"; else ok "预告/预检路径未起引擎"; fi
+if pgrep -f "$FAKE_ENGINE" >/dev/null 2>&1; then fail "预告/预检路径不应起引擎"; else ok "预告/预检路径未起引擎"; fi
 
 echo "== Phase 7：resumeKeepAliveOnLaunch 恢复走预检 / 倒计时从 running 重起算 =="
 stop_test_app

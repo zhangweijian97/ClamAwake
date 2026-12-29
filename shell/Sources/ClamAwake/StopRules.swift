@@ -131,13 +131,12 @@ enum SystemSampler {
     /// 测试钩子（仅环境变量非空时生效；生产不设即走真实读数）：
     ///   CLAMAWAKE_TEST_BATTERY_PERCENT=25 / CLAMAWAKE_TEST_ON_BATTERY=1|0 / CLAMAWAKE_TEST_THERMAL=serious
     static func batteryStatus() -> BatteryReading {
-        let env = ProcessInfo.processInfo.environment
         var overrideOnBattery: Bool?
-        if let raw = env["CLAMAWAKE_TEST_ON_BATTERY"], let parsed = parseBoolOverride(raw) {
+        if let raw = TestEnvironment.onBatteryOverride, let parsed = parseBoolOverride(raw) {
             overrideOnBattery = parsed
         }
         var overridePercent: Int?
-        if let raw = env["CLAMAWAKE_TEST_BATTERY_PERCENT"], let value = Int(raw) {
+        if let raw = TestEnvironment.batteryPercentOverride, let value = Int(raw) {
             overridePercent = min(max(value, 0), 100)
         }
 
@@ -178,7 +177,7 @@ enum SystemSampler {
     }
 
     static func thermalLevel() -> ThermalLevel {
-        if let raw = ProcessInfo.processInfo.environment["CLAMAWAKE_TEST_THERMAL"]?.lowercased() {
+        if let raw = TestEnvironment.thermalOverride?.lowercased() {
             switch raw {
             case "nominal": return .nominal
             case "fair": return .fair
@@ -202,7 +201,7 @@ enum SystemSampler {
 enum ShellEventLog {
     static var fileURL: URL {
         // 测试钩子：集成测试把日志写到临时目录，不污染真实运行日志
-        if let dir = ProcessInfo.processInfo.environment["CLAMAWAKE_TEST_LOG_DIR"], !dir.isEmpty {
+        if let dir = TestEnvironment.logDirectory {
             return URL(fileURLWithPath: dir).appendingPathComponent("shell.log")
         }
         return FileManager.default.homeDirectoryForCurrentUser
