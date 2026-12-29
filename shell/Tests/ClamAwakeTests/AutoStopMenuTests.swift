@@ -110,7 +110,7 @@ final class AutoStopMenuTests: XCTestCase {
         XCTAssertTrue(sub.items.contains { $0.title == "当前：管理员密码授权（未安装掌闸服务）" })
         XCTAssertTrue(sub.items.contains { $0.title == "安装掌闸服务（一次授权，之后开关免密）…" })
         let titles = controller.buildMenuForTesting().items.map(\.title)
-        XCTAssertTrue(titles.contains("ClamAwake v0.4.0"))
+        XCTAssertTrue(titles.contains("ClamAwake v0.4.1"))
         XCTAssertFalse(titles.contains("ClamAwake v0.3.11"))
     }
 

@@ -16,7 +16,7 @@ final class GateDaemonTests: GateTestCase {
         let initial = send(processor, GateRequest(op: .state, reason: "cli:status"), connection: 1)
         XCTAssertTrue(initial.ok)
         XCTAssertEqual(initial.protocolVersion, 1)
-        XCTAssertEqual(initial.serviceVersion, "0.4.0")
+        XCTAssertEqual(initial.serviceVersion, "0.4.1")
         XCTAssertEqual(initial.errorCode, "")
         XCTAssertFalse(initial.leaseHeld)
         XCTAssertEqual(initial.leaseCount, 0)
@@ -86,7 +86,7 @@ final class GateDaemonTests: GateTestCase {
         XCTAssertEqual(malformed.errorCode, GateErrorCode.badRequest.rawValue)
         XCTAssertEqual(malformed.message, "malformed")
         XCTAssertEqual(malformed.protocolVersion, 1)
-        XCTAssertEqual(malformed.serviceVersion, "0.4.0")
+        XCTAssertEqual(malformed.serviceVersion, "0.4.1")
         XCTAssertTrue(malformed.desired, "bad_request reply still carries current desired")
         XCTAssertEqual(malformed.leaseCount, 1)
         XCTAssertFalse(malformed.leaseHeld)
@@ -145,7 +145,7 @@ final class GateDaemonTests: GateTestCase {
         XCTAssertFalse(reply.ok)
         XCTAssertEqual(reply.errorCode, GateErrorCode.unsupportedProtocol.rawValue)
         XCTAssertEqual(reply.protocolVersion, 1)
-        XCTAssertEqual(reply.serviceVersion, "0.4.0")
+        XCTAssertEqual(reply.serviceVersion, "0.4.1")
         XCTAssertTrue(reply.desired, "unsupported_protocol reply still carries current desired")
         XCTAssertFalse(reply.leaseHeld)
         XCTAssertEqual(env.ledger.leaseCount, 1)
@@ -165,7 +165,7 @@ final class GateDaemonTests: GateTestCase {
         let hold = send(processor, GateRequest(op: .hold, reason: "test:v2", protocolVersion: 2), connection: 1)
         XCTAssertTrue(hold.ok)
         XCTAssertEqual(hold.protocolVersion, 2)
-        XCTAssertEqual(hold.serviceVersion, "0.4.0")
+        XCTAssertEqual(hold.serviceVersion, "0.4.1")
         XCTAssertTrue(hold.leaseHeld)
         XCTAssertTrue(hold.desired)
 
@@ -173,7 +173,7 @@ final class GateDaemonTests: GateTestCase {
         XCTAssertFalse(v1.ok)
         XCTAssertEqual(v1.errorCode, "unsupported_protocol")
         XCTAssertEqual(v1.protocolVersion, 2)
-        XCTAssertEqual(v1.serviceVersion, "0.4.0")
+        XCTAssertEqual(v1.serviceVersion, "0.4.1")
     }
 
     func testProcessorLogsReasonAsInertText() {
@@ -264,7 +264,7 @@ final class GateDaemonTests: GateTestCase {
         XCTAssertEqual(env.writer.setCalls, [false])
         assertState(env, owned: false, desired: true)
         let text = logText(env)
-        XCTAssertTrue(text.contains("start version=0.4.0 protocol=1"))
+        XCTAssertTrue(text.contains("start version=0.4.1 protocol=1"))
         XCTAssertTrue(text.contains("reconcile state=owned action=off result=ok desired=kept"))
         XCTAssertTrue(text.contains("pin-invalid reason=missing"))
         XCTAssertFalse(text.contains("self-check"))

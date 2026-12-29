@@ -270,6 +270,9 @@ enum GateResumeDecision: Equatable {
     case allowPlugged
     case denyClear
     case `defer`
+    /// 0.4.1（goal-0c75e0）：服务有 pin 但暂不可达（daemon 冷启动/被 bootout）。
+    /// 与 defer 同性质：不启动引擎、不回退密码窗，短间隔重试等服务就绪后自动 hold。
+    case deferServiceUnavailable
     case fallback
 }
 
@@ -477,6 +480,9 @@ enum GatePolicy {
         preflightOK: Bool
     ) -> GateResumeDecision {
         guard localResumeKey else { return .noOp }
+        // 0.4.1：unavailable 是暂态（daemon 按需拉起需要时间），defer 重试而非退回密码窗；
+        // not_installed / mismatch 是持久态，回退密码路径才有意义。
+        if serviceState == .unavailable { return .deferServiceUnavailable }
         guard serviceState == .ready else { return .fallback }
         guard let desired else { return .defer }
         if keepAliveMode == .plugged { return .allowPlugged }

@@ -2,7 +2,14 @@
 
 > 本文件是项目级长期上下文：定位、结构、构建发布链、关键决策与坑。**进度与当前推进以 goal board 为准**（方向卡 `goal-85105e`，产品化探讨 `goal-645c4e`，项目卡 `proj-b407e1`），这里不复制进度。
 
-## 2026-12-29 16:25 换场现场（最新，先读）
+## 2026-12-29 17:05 0.4.1 双修复代码收口（最新，先读）
+
+- **已完成（分支 fix/colorsync-stable-serial，未 push/未换装/未发版）**：goal-0c75e0 密码链 + goal-9aba91 虚拟屏身份稳定化，版本 0.4.1（bundle 13）。commit：17d7d28（密码链：resume 遇 service unavailable 判暂态 → deferServiceUnavailable，1.5s×12 重试、每次重新 evaluateResume，预算耗尽 fail-closed 不弹密码窗；daemon 空闲退出 5s→30s；重试守卫改「不在 running 即重试」）；0c6a3e6（身份：DisplayIdentity.swift 为三元组唯一事实源，serial 从 productID 派生（非 0、同尺寸恒定），vd-engine 弃用 UInt32.random；build-app.sh 引擎编译改为临时目录 main.swift+DisplayIdentity.swift 组装）。
+- **验证读数**：swift test 全绿（ClamAwakeTests 110 + GateTests 97 = 207，0 失败；新增冷启动 defer→就绪自动 hold 无密码窗、预算耗尽 fail-closed、DisplayIdentity 4 例）；身份实验：编译引擎连续建屏 3 次（1800x1169），/Library/ColorSync/Profiles/Displays/ 文件数 244→244、目录 md5 前后一致（11004457921826b65f6e55fda5da2507）——ICC 不再随建屏新增。
+- **注意**：e2e auto-stop 场景 pin 指向不存在路径（notInstalled → 回退路径），unavailable 暂态由单测覆盖；单测/开发期不会触发真实管理员密码窗（假闸 CLAMAWAKE_TEST_SLEEP_GUARD 生产 bundle id 下忽略）。存量 228 个泄漏 ICC 未动（HANDOFF 16:25 段的步骤 (3) 清理仍待一次管理员授权）。
+- **复审修复（同日，评审 needs-fixes）**：C-1 gate-service.sh bundle 版本 12→13 + build-app.sh 加 app/daemon 版本一致性自检（不等即构建失败）；I-1 defer 预算与引擎重试预算解耦（scheduleResumeRetry consumesRetryBudget:false，1.5s×12 真实可达）；I-2 新增走真实调度环的预算归属用例；M-1 swiftc 失败时 ENGINE_TMP trap 清理；M-3 本条与 README 升级注记补「升版必须重装掌闸服务，否则 pin client_version 旧版 → probe mismatch → 密码窗（设计内回退，非修复失效）」；M-2 serial=productID 低 16 位的尺寸碰撞已注释记录（当前尺寸档用不到）。
+
+## 2026-12-29 16:25 换场现场
 
 - **已完成**：0.4.0 于 15:21 本地换装（一次管理员授权）；免密开关（AI 通道两拍 + 确认窗允许）与崩溃自动撤闸/自动恢复已实测通过；独立复评通过；代码 f8589cb + 文档 d6b9a6e（未 push/未 tag/未发 Release）。
 - **16:12 第二次重启后的两件新事**：① 登录自动恢复遇掌闸服务冷启动（登录时 probe 连续 unavailable → 退回 osascript 管理员密码窗并被取消 → 保活未开；shell.log `gate-write path=osascript action=hold source=resume result=cancelled`）→ 已另立 **goal-0c75e0**；② 之后手动用免密确认窗 start（display 5）成功，但 ClamAwake 既有的「虚拟屏 × macOS ColorSync」泄漏再次触发（ColorSync 进程合计约 20% CPU，停掉 vd-engine 也不停）。

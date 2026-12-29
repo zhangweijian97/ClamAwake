@@ -259,6 +259,8 @@ final class GatePolicyTests: XCTestCase {
                             let expected: GateResumeDecision
                             if !local {
                                 expected = .noOp
+                            } else if state == .unavailable {
+                                expected = .deferServiceUnavailable  // 0.4.1：暂态冷启动 defer 重试
                             } else if state != .ready {
                                 expected = .fallback
                             } else if desired == nil {
@@ -280,7 +282,12 @@ final class GatePolicyTests: XCTestCase {
         // 伪造 resume 不产生 hold：desired=false 且 battery → denyClear
         XCTAssertEqual(GatePolicy.resumeDecision(localResumeKey: true, serviceState: .ready, desired: false, keepAliveMode: .battery, preflightOK: true), .denyClear)
         // 非 ready 沿用 0.3.11（本地键）
+        // 0.4.1（goal-0c75e0）：unavailable=暂态冷启动 → defer 重试，不回退密码窗
+        XCTAssertEqual(GatePolicy.resumeDecision(localResumeKey: true, serviceState: .unavailable, desired: nil, keepAliveMode: .battery, preflightOK: true), .deferServiceUnavailable)
+        XCTAssertEqual(GatePolicy.resumeDecision(localResumeKey: true, serviceState: .unavailable, desired: nil, keepAliveMode: .plugged, preflightOK: true), .deferServiceUnavailable)
+        // not_installed / mismatch 仍是持久回退
         XCTAssertEqual(GatePolicy.resumeDecision(localResumeKey: true, serviceState: .notInstalled, desired: nil, keepAliveMode: .battery, preflightOK: true), .fallback)
+        XCTAssertEqual(GatePolicy.resumeDecision(localResumeKey: true, serviceState: .mismatch, desired: nil, keepAliveMode: .battery, preflightOK: true), .fallback)
         // desired 未知 fail-closed
         XCTAssertEqual(GatePolicy.resumeDecision(localResumeKey: true, serviceState: .ready, desired: nil, keepAliveMode: .plugged, preflightOK: true), .defer)
     }

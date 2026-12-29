@@ -125,7 +125,9 @@ launch_app() {
   CLAMAWAKE_TEST_THERMAL="$thermal" CLAMAWAKE_TEST_ON_BATTERY="$onbatt" \
     CLAMAWAKE_TEST_BATTERY_PERCENT="$pct" CLAMAWAKE_TEST_SLEEP_GUARD="$gate" \
     CLAMAWAKE_TEST_LOG_DIR="$LOG_DIR" \
+    # pin 指向不存在路径 → 探测 notInstalled → 回退路径（0.4.1 起 unavailable 是暂态 defer，由单测覆盖）
     CLAMAWAKE_TEST_ENGINE_PATH="$FAKE_ENGINE" CLAMAWAKE_TEST_ENGINE_FAKE_RUNNING=1 \
+    CLAMAWAKE_TEST_GATE_PIN="$TMP/absent-pin.plist" \
     "$APPBIN" >"$TMP/app.out" 2>"$TMP/app.err" &
   APP_PID=$!
   for _ in $(seq 1 60); do

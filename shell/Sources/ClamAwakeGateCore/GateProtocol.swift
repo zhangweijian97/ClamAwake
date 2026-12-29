@@ -10,7 +10,7 @@ public enum GateProtocol {
     /// 线协议版本（与 gate-service.sh 的 PROTOCOL_VERSION 对齐，单测防漂移）
     public static let version = 1
     /// 服务/App 版本串（协议回复的 service_version）
-    public static let serviceVersion = "0.4.0"
+    public static let serviceVersion = "0.4.1"
     /// 生产 Mach 服务名
     public static let machService = "com.clamawake.gate"
     /// 请求体上限：4 KiB
@@ -22,7 +22,9 @@ public enum GateProtocol {
     /// 同时接受的连接数上限
     public static let maxConnections = 16
     /// 空闲退出等待秒数
-    public static let idleExitSeconds: TimeInterval = 5
+    /// 0.4.1 起 5→30：空闲 5 秒退出让 daemon 频繁冷启动（登录恢复 probe 常赶不上，
+    /// goal-0c75e0 的触发条件）；30 秒覆盖登录后 App 启动恢复窗口，又不会常驻。
+    public static let idleExitSeconds: TimeInterval = 30
 }
 
 /// NSXPC 线接口：request = JSON(GateRequest)，reply = JSON(GateReply)。
