@@ -511,12 +511,14 @@ final class StatusBarController: NSObject {
     /// 回退模式沿用 0.3.11 本地键；desired=false 且 battery → 清键不启动；desired 未知 → fail-closed。
     /// 建屏是瞬态动作，失败重试 2 次——只重试引擎启动，不重试授权窗（用户取消就不反复弹）。
     func resumeKeepAliveIfNeeded() {
-        attemptResumeStart(remainingRetries: 2)
+        attemptResumeStart(remainingRetries: 2, remainingServiceDefers: 12)
     }
 
     /// 启动恢复的每次尝试（首次与重试共用；评审 C-2）：必须重新 evaluateResume（现读 daemon desired 与
     /// 当前 mode），不得沿用旧决策直接 start；票据绑定本次评估，handleEnteredRunning(.resume) 消费一次。
-    func attemptResumeStart(remainingRetries: Int) {
+    /// `remainingServiceDefers`：掌闸服务 unavailable（冷启动）时的 defer 预算（0.4.1，goal-0c75e0）
+    /// ——服务按需拉起需要时间，短间隔重试等它就绪；预算耗尽 fail-closed（只记录，不弹密码窗）。
+    func attemptResumeStart(remainingRetries: Int, remainingServiceDefers: Int) {
         let local = UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch")
         guard local else { return }
         let preflightOK = preflightStopReason() == nil
@@ -533,6 +535,16 @@ final class StatusBarController: NSObject {
             startKeepAlive(source: .resume)
             refreshIcon()
             scheduleResumeRetry(remainingRetries: remainingRetries)
+        case .deferServiceUnavailable:
+            if remainingServiceDefers > 0 {
+                gate.logEvent("resume-deferred reason=service-unavailable left=\(remainingServiceDefers)")
+                scheduleResumeRetry(remainingRetries: remainingRetries,
+                                    remainingServiceDefers: remainingServiceDefers - 1, interval: 1.5)
+            } else {
+                // 预算耗尽：fail-closed——保留本地键与 desired，不启动、不弹密码窗；下次启动再试
+                gate.logEvent("resume-failed reason=service-unavailable")
+                refreshIcon()
+            }
         case .denyClear:
             UserDefaults.standard.set(false, forKey: "resumeKeepAliveOnLaunch")
             gate.logEvent("resume-denied reason=desired-false")
@@ -548,13 +560,16 @@ final class StatusBarController: NSObject {
         }
     }
 
-    private func scheduleResumeRetry(remainingRetries: Int) {
+    private func scheduleResumeRetry(remainingRetries: Int, remainingServiceDefers: Int = 0, interval: TimeInterval = 2.5) {
         guard remainingRetries > 0 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) { [weak self] in
             guard let self else { return }
-            guard case .failed = self.engine.phase else { return }
+            // 0.4.1：改为「不在 running 才重试」——unavailable 冷启动 defer 期间引擎未启动（stopped），
+            // 旧守卫（只认 .failed）会让 defer 永远排不上重试；运行中则无需再试。
+            // 用户此间显式关闭会清本地 resume 键，attemptResumeStart 顶部 guard 自然终止循环。
+            if case .running = self.engine.phase { return }
             // 评审 C-2：重试前重新 evaluateResume（重读 desired 与 mode），不直接 startKeepAlive(.resume)
-            self.attemptResumeStart(remainingRetries: remainingRetries - 1)
+            self.attemptResumeStart(remainingRetries: remainingRetries - 1, remainingServiceDefers: remainingServiceDefers)
         }
     }
 
@@ -811,7 +826,7 @@ final class StatusBarController: NSObject {
         let quit = NSMenuItem(title: "退出 ClamAwake", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-        menu.addItem(caption("ClamAwake v0.4.0"))
+        menu.addItem(caption("ClamAwake v0.4.1"))
         return menu
     }
 

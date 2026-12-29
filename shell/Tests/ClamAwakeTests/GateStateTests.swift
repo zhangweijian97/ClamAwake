@@ -852,17 +852,62 @@ final class GateStateTests: XCTestCase {
         w2.host.keepAliveMode = .battery
         w2.client.stateReply = nil   // 第一次重试：desired 未知 → defer（保留键、不启动）
         let bar = StatusBarController(gate: w2.controller)
-        bar.attemptResumeStart(remainingRetries: 1)
+        bar.attemptResumeStart(remainingRetries: 1, remainingServiceDefers: 0)
         XCTAssertTrue(UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch"), "desired 未知时保留本地键")
         XCTAssertTrue(w2.logsMatching("resume-deferred reason=desired-unknown").count == 1)
         XCTAssertTrue(w2.client.holdCalls.isEmpty)
         // 之后 desired 明确为 false，再走重试入口：重新评估 → denyClear，清键且不启动/hold
         w2.client.stateReply = stateReply(desired: false)
-        bar.attemptResumeStart(remainingRetries: 0)
+        bar.attemptResumeStart(remainingRetries: 0, remainingServiceDefers: 0)
         XCTAssertFalse(UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch"), "desired=false 清本地键")
         XCTAssertTrue(w2.logsMatching("resume-denied reason=desired-false").count == 1)
         XCTAssertTrue(w2.client.holdCalls.isEmpty)
         XCTAssertEqual(w2.host.finishStopCalls, 0)
+    }
+
+    // MARK: - 0.4.1（goal-0c75e0）：登录恢复遇掌闸服务冷启动
+
+    func testResumeUnavailableDefersThenReadyAutoHoldsWithoutPasswordWindow() {
+        let suite = "ClamAwakeResumeColdStart-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        _ = defaults
+        let oldKey = UserDefaults.standard.object(forKey: "resumeKeepAliveOnLaunch")
+        UserDefaults.standard.set(true, forKey: "resumeKeepAliveOnLaunch")
+        defer {
+            if let oldKey { UserDefaults.standard.set(oldKey, forKey: "resumeKeepAliveOnLaunch") }
+            else { UserDefaults.standard.removeObject(forKey: "resumeKeepAliveOnLaunch") }
+        }
+        let w = makeWorld(serviceState: .ready)
+        w.host.keepAliveMode = .battery
+        // 冷启动：服务暂不可达 → deferServiceUnavailable（defer 重试，不回退密码窗、不启动引擎）
+        w.client.probeResult = .unavailable
+        let bar = StatusBarController(gate: w.controller)
+        bar.attemptResumeStart(remainingRetries: 0, remainingServiceDefers: 1)
+        XCTAssertTrue(w.logsMatching("resume-deferred reason=service-unavailable").count == 1)
+        XCTAssertTrue(w.client.holdCalls.isEmpty)
+        XCTAssertTrue(w.fallback.setCalls.isEmpty, "unavailable 不得退回 osascript 密码窗")
+        XCTAssertFalse(w.host.keepAliveOn, "defer 不启动引擎")
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: "resumeKeepAliveOnLaunch"), "defer 保留本地键")
+        // 服务就绪（daemon 拉起完成，desired=true）→ 重新评估后进入 running 自动 hold（服务路径，无密码窗）
+        // （控制器层模拟进入 running，同既有用例；不拉真引擎）
+        w.client.probeResult = .ready
+        w.client.stateReply = stateReply(desired: true)
+        XCTAssertEqual(w.controller.evaluateResume(localResumeKey: true, preflightOK: true).decision, .allowBattery)
+        w.controller.handleEnteredRunning(source: .resume)
+        pumpRunLoop()
+        XCTAssertEqual(w.client.holdCalls, ["resume"], "服务就绪后自动 hold")
+        XCTAssertTrue(w.fallback.setCalls.isEmpty)
+        // 预算耗尽（服务始终 unavailable）→ fail-closed：只记录，不启动、不弹窗
+        let w2 = makeWorld(serviceState: .ready)
+        w2.host.keepAliveMode = .battery
+        w2.client.probeResult = .unavailable
+        let bar2 = StatusBarController(gate: w2.controller)
+        bar2.attemptResumeStart(remainingRetries: 0, remainingServiceDefers: 0)
+        XCTAssertTrue(w2.logsMatching("resume-failed reason=service-unavailable").count == 1)
+        XCTAssertTrue(w2.client.holdCalls.isEmpty)
+        XCTAssertTrue(w2.fallback.setCalls.isEmpty)
+        XCTAssertFalse(w2.host.keepAliveOn)
     }
 
     // MARK: - 评审 I-1：重连中 CLI 确认取消 → 重连继续 / 保护恢复

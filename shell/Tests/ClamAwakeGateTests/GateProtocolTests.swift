@@ -39,7 +39,7 @@ final class GateProtocolTests: XCTestCase {
         XCTAssertEqual(decoded, reply)
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(object["protocol_version"] as? Int, 1)
-        XCTAssertEqual(object["service_version"] as? String, "0.4.0")
+        XCTAssertEqual(object["service_version"] as? String, GateProtocol.serviceVersion)
         XCTAssertEqual(object["ok"] as? Bool, true)
         XCTAssertEqual(object["lease_held"] as? Bool, true)
         XCTAssertEqual(object["lease_count"] as? Int, 2)
@@ -70,13 +70,13 @@ final class GateProtocolTests: XCTestCase {
 
     func testValidationConstants() {
         XCTAssertEqual(GateProtocol.version, 1)
-        XCTAssertEqual(GateProtocol.serviceVersion, "0.4.0")
+        XCTAssertEqual(GateProtocol.serviceVersion, "0.4.1")
         XCTAssertEqual(GateProtocol.machService, "com.clamawake.gate")
         XCTAssertEqual(GateProtocol.maxRequestBytes, 4096)
         XCTAssertEqual(GateProtocol.maxReasonLength, 160)
         XCTAssertEqual(GateProtocol.recommendedReasonLength, 120)
         XCTAssertEqual(GateProtocol.maxConnections, 16)
-        XCTAssertEqual(GateProtocol.idleExitSeconds, 5)
+        XCTAssertEqual(GateProtocol.idleExitSeconds, 30)
     }
 
     func testValidRequestsForAllOps() {
