@@ -16,8 +16,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$ROOT/dist"
 APP="$DIST/ClamAwake.app"
-APP_VERSION="0.4.0"
-BUNDLE_VERSION="12"
+APP_VERSION="0.4.1"
+BUNDLE_VERSION="13"
 APP_IDENTIFIER="com.clamawake.app"
 DAEMON_IDENTIFIER="com.clamawake.gate"
 GATE_PROTOCOL_SWIFT="$ROOT/shell/Sources/ClamAwakeGateCore/GateProtocol.swift"
@@ -77,7 +77,12 @@ chmod 755 "$APP/Contents/Resources/Gate/gate-service.sh"
 cp "$ROOT/assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "==> [3/6] 编译引擎 vd-engine 入 Resources（只编译 src/ 源码，不改源码）"
-swiftc -O "$ROOT/src/vd-engine.swift" -o "$APP/Contents/Resources/vd-engine"
+# 入口文件须名 main.swift（swiftc 多文件编译的顶层代码入口）——临时目录组装，不改源码
+ENGINE_TMP="$(mktemp -d)"
+cp "$ROOT/src/vd-engine.swift" "$ENGINE_TMP/main.swift"
+cp "$ROOT/shell/Sources/ClamAwakeGateCore/DisplayIdentity.swift" "$ENGINE_TMP/DisplayIdentity.swift"
+swiftc -O "$ENGINE_TMP/main.swift" "$ENGINE_TMP/DisplayIdentity.swift" -o "$APP/Contents/Resources/vd-engine"
+rm -rf "$ENGINE_TMP"
 chmod 755 "$APP/Contents/Resources/vd-engine"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

@@ -57,7 +57,7 @@ import Darwin
 
 /// 引擎版本：与 ClamAwake 应用版本对齐（build-app.sh 的 APP_VERSION）。
 /// DSH 插件装载时读 `vd-engine version` 与包内声明比对，用于发现「应用与插件的引擎不同步」。
-let engineVersion = "0.4.0"
+let engineVersion = "0.4.1"
 
 // MARK: - 用法与退出码
 
@@ -132,7 +132,7 @@ private enum ObjC {
 /// 依据（强信号、非实测建屏）：本机当前在线的那块第三方虚拟屏读数 vendor=4660(0x1234) / product=22136(0x5678) /
 /// serial=1，正是 descriptor 里的占位值，说明 CGDisplayVendorNumber 会透传 descriptor.vendorID。
 /// 仍作「提示」不作判据——未实测本引擎自己的 vendor 是否原样落地。
-private let kyaVendorID: UInt32 = 0x4B5941  // "KYA"
+private let kyaVendorID = clamAwakeVendorID  // "KYA"（定义在 ClamAwakeGateCore/DisplayIdentity.swift，编译时一并纳入）
 
 // MARK: - 私有对象构造
 
@@ -220,12 +220,13 @@ func createVirtualDisplay(logicalWidth: Int, logicalHeight: Int, hidpi: Bool) th
     ObjC.voidWithPoint(descriptor, NSSelectorFromString("setGreenPrimary:"), CGPoint(x: 0.265, y: 0.690))
     ObjC.voidWithPoint(descriptor, NSSelectorFromString("setBluePrimary:"), CGPoint(x: 0.150, y: 0.060))
     ObjC.voidWithPoint(descriptor, NSSelectorFromString("setWhitePoint:"), CGPoint(x: 0.3127, y: 0.3290))
-    // 身份：vendor 打本引擎标记；product 里编进逻辑尺寸，让不同尺寸各有一份模式偏好
-    // （hidpi-mirror 同法：macOS 按 vendor+product 存模式偏好，同一身份换尺寸会吃到旧偏好）
-    ObjC.voidWithUInt32(descriptor, NSSelectorFromString("setVendorID:"), kyaVendorID)
-    let productID = (UInt32(2) << 24) | (UInt32(logicalWidth & 0xFFF) << 12) | UInt32(logicalHeight & 0xFFF)
-    ObjC.voidWithUInt32(descriptor, NSSelectorFromString("setProductID:"), productID)
-    ObjC.voidWithUInt32(descriptor, NSSelectorFromString("setSerialNum:"), UInt32.random(in: 1...0xFFFF))
+    // 身份三元组（vendor/product/serial）统一由 clamAwakeDisplayIdentity 派生：
+    // serial 必须稳定——随机 serial（≤0.4.0）让每次建屏都是新显示身份，
+    // ColorSync 随之每次新建一个 ICC profile 并无限累积（0.4.1 修复的根因，见 DisplayIdentity.swift）
+    let identity = clamAwakeDisplayIdentity(logicalWidth: logicalWidth, logicalHeight: logicalHeight)
+    ObjC.voidWithUInt32(descriptor, NSSelectorFromString("setVendorID:"), identity.vendorID)
+    ObjC.voidWithUInt32(descriptor, NSSelectorFromString("setProductID:"), identity.productID)
+    ObjC.voidWithUInt32(descriptor, NSSelectorFromString("setSerialNum:"), identity.serialNumber)
 
     // 建实例：[[CGVirtualDisplay alloc] initWithDescriptor:descriptor]
     let vdClass = try classNamed("CGVirtualDisplay")
