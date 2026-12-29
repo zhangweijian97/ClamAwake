@@ -2,6 +2,15 @@
 
 > 本文件是项目级长期上下文：定位、结构、构建发布链、关键决策与坑。**进度与当前推进以 goal board 为准**（方向卡 `goal-85105e`，产品化探讨 `goal-645c4e`，项目卡 `proj-b407e1`），这里不复制进度。
 
+## 2026-12-29 16:25 换场现场（最新，先读）
+
+- **已完成**：0.4.0 于 15:21 本地换装（一次管理员授权）；免密开关（AI 通道两拍 + 确认窗允许）与崩溃自动撤闸/自动恢复已实测通过；独立复评通过；代码 f8589cb + 文档 d6b9a6e（未 push/未 tag/未发 Release）。
+- **16:12 第二次重启后的两件新事**：① 登录自动恢复遇掌闸服务冷启动（登录时 probe 连续 unavailable → 退回 osascript 管理员密码窗并被取消 → 保活未开；shell.log `gate-write path=osascript action=hold source=resume result=cancelled`）→ 已另立 **goal-0c75e0**；② 之后手动用免密确认窗 start（display 5）成功，但 ClamAwake 既有的「虚拟屏 × macOS ColorSync」泄漏再次触发（ColorSync 进程合计约 20% CPU，停掉 vd-engine 也不停）。
+- **根因已定位（源码）**：`src/vd-engine.swift:228` 每次建虚拟屏用 `UInt32.random(in: 1...0xFFFF)` 作 serialNum → 每次都是新显示身份 → `/Library/ColorSync/Profiles/Displays/` 每次新增一个 `ClamAwake 画布-<UUID>.icc`；自 11-08 累计 228 个（总 243 个 ICC；0.3.11 同源）。**重启只清内存里的 ColorSync/WindowServer 循环，不清这些文件；再开虚拟屏会再触发**。已另立 **goal-9aba91**。
+- **当前现场（16:25）**：ClamAwake 已停 —— `phase=stopped`、`protecting=no`、`SleepDisabled=0`、state `desired=false`、本地 resume 键已删（下次登录不会弹密码窗、不会自动开保活）；app/daemon 仍在（菜单栏可用）；ColorSync 仍约 15–20% CPU，待修复后的最后重启清理。**本文件 15:21–15:26 段中「当前 protecting=yes/display 7」已被本现场取代。**
+- **下一场（新会话，用户 16:25「换场继续」已认可方向）**：主卡 **goal-9aba91**——(1) 小实验验证稳定 serial 能否让虚拟屏复用同一 ColorSync profile（不再新增 ICC）；(2) 改 `src/vd-engine.swift:228` 为稳定值；(3) 备份并移走 228 个旧 ICC + 重置 ColorSync 设备缓存（一次管理员授权）；(4) 同批修 **goal-0c75e0**（resume 在 service unavailable 时 defer+重试，不退回密码窗）；(5) 重建 0.4.1 → 测试/独立复评 → 一次管理员授权重装 → **最后只重启一次**验证 ColorSync 平稳 + 登录自动恢复。**goal-704aa7**（崩溃/被杀后孤儿 vd-engine/caffeinate 清理）用户未排序，可后置。
+- 相关卡：goal-c728ed（B，完成，含换场补记）、goal-18b9e3（崩溃撤闸，完成；被 claude-code 会话锁，未回写）、goal-9aba91、goal-0c75e0、goal-704aa7。
+
 ## 项目定位
 
 自研独立产品：单机 Mac 的 AI 熄屏保活工具——合盖后机器继续跑、屏幕熄灭。**独立发布链**（GitHub Releases + DMG、GPL-3.0 开源），不进个人成长系统的工具库、不进 tools-registry 部署链（制品管理系统口径：自研独立项目，部署属性只是维度）。
