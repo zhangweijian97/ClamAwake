@@ -1,6 +1,6 @@
 # ClamAwake 架构说明
 
-> 适用版本：0.4.0（2026-12-29，开关免密 B：root 掌闸服务 + 自动恢复授权收归 root state）。当前为工作树状态：代码/脚本/测试已改（未 push、未 tag、未发版、未换装 `/Applications`——装机仍 0.3.11，掌闸服务未安装）；集成 e2e 与实机验收读数见 [ACCEPTANCE.md](ACCEPTANCE.md)。本文写本产品真实机制与边界：行为以源码为准（`shell/Sources/ClamAwake/`、`shell/Sources/ClamAwakeGateCore/`、`shell/Sources/ClamAwakeGateService/`、`shell/Sources/ClamAwakeGate/`、`src/vd-engine.swift`、`shell/Resources/Gate/gate-service.sh`、`scripts/`）。分发见 [DISTRIBUTION.md](DISTRIBUTION.md)，安全边界见 [SECURITY.md](../SECURITY.md)。
+> 适用版本：0.4.0（2026-12-29，开关免密 B：root 掌闸服务 + 自动恢复授权收归 root state）。当前状态：代码/脚本/测试已改；**已本地换装 0.4.0（2026-12-29 15:21）、掌闸服务已安装运行**；未 push、未 tag、未发版；实机验收部分完成（B/D/G，见 [ACCEPTANCE.md](ACCEPTANCE.md) §6）。集成 e2e 与实机验收读数见 [ACCEPTANCE.md](ACCEPTANCE.md)。本文写本产品真实机制与边界：行为以源码为准（`shell/Sources/ClamAwake/`、`shell/Sources/ClamAwakeGateCore/`、`shell/Sources/ClamAwakeGateService/`、`shell/Sources/ClamAwakeGate/`、`src/vd-engine.swift`、`shell/Resources/Gate/gate-service.sh`、`scripts/`）。分发见 [DISTRIBUTION.md](DISTRIBUTION.md)，安全边界见 [SECURITY.md](../SECURITY.md)。
 
 ## 1. 产品分工：各管一件事
 
